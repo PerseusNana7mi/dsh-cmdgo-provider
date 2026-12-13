@@ -57,11 +57,11 @@
 
 ## 访问控制
 
-0.9.4 的处理逻辑位于 `src/index.ts`，适用于[当前兼容的 DSH 版本](troubleshooting.md#版本兼容性)。
+插件在 `webServer` 上注册受保护的 `/api/cmdgo` 前缀，卸载时撤销注册。
 
-1. 有 `connection` 服务时，调用 `requestRejection({ headers })`，由宿主检查浏览器会话及请求来源。拒绝时记录 `[cmdgo] 已拒绝`。
-2. 该服务缺席时，`browserTrustRejection()` 只接受回环主机，拒绝 `Sec-Fetch-Site: cross-site`。若存在 `Origin`，其主机和端口需与 `Host` 一致。这层检查不能代替完整的会话鉴权。
-3. POST 还检查 JSON 内容类型，避免普通跨站表单触发账号删除或额度刷新。类型不符时返回 `415`。
+- DSH 0.3 的宿主先检查请求来源和会话，插件再确认身份为 `owner`。未登录返回 `401`，来源不可信或身份无权访问返回 `403`。宿主在进入插件前拒绝请求时可能返回纯文本。
+- 旧版有 `connection.requestRejection` 时，插件调用该方法检查来源和浏览器会话。只有缺少连接服务时才使用 `browserTrustRejection()`，要求回环主机、无跨站标记，且提供的 `Origin` 与 `Host` 主机和端口一致。此检查不能代替会话鉴权。
+- POST 要求 `application/json`，允许附加字符集。类型不符返回 `415`，请求体超过 64 KiB 返回 `413`，空正文、无效 JSON 或非对象返回 `400`。
 
 ## OAuth 回调
 

@@ -25,6 +25,10 @@
 import { readFile } from 'node:fs/promises'
 import z from '@deepseek-ai/schemastery'
 import { apply, Config } from '../lib/index.js'
+import semver from 'semver'
+
+// 禁止 apply() 的后台目录扫描访问外网。
+globalThis.fetch = async () => new Response('offline', { status: 503 })
 
 const failures = []
 const check = (label, ok, extra) => {
@@ -252,24 +256,25 @@ if (vol === undefined) {
 }
 
 /* ---------- [7] peer 范围（issue #8 问题二） ---------- */
-console.log('[7] peer 范围覆盖 0.2.0 稳定版')
+console.log('[7] 按宿主 includePrerelease 规则检查所有 DSH peer')
 const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
 const dshPeers = Object.entries(manifest.peerDependencies ?? {}).filter(([name]) => name.startsWith('@deepseek-ai/dsh-'))
-check('有 dsh-* peer', dshPeers.length > 0, String(dshPeers.length))
-const badRanges = dshPeers.filter(([, range]) => !String(range).includes('0.2.0'))
-check('每个 dsh-* peer 的范围都覆盖 0.2.0（issue #8 的定时炸弹）',
-  badRanges.length === 0, JSON.stringify(badRanges))
-check('采纳 `|| ^0.2.0-rc.1` 形式',
-  dshPeers.every(([, range]) => String(range).includes('^0.2.0-rc.1')), JSON.stringify(dshPeers))
+check('六个 DSH peer 均已声明', dshPeers.length === 6, String(dshPeers.length))
+for (const [expected, versions] of [
+  [true, ['0.1.0-rc.6', '0.1.5-rc.3', '0.1.7-rc.2', '0.2.0-rc.1', '0.2.0', '0.2.2-rc.5', '0.3.0-rc.1', '0.3.0']],
+  [false, ['0.1.0-rc.5', '0.3.0-beta.1', '0.4.0-rc.1', '0.4.0']],
+]) {
+  for (const version of versions) {
+    const wrong = dshPeers.filter(([, range]) => semver.satisfies(version, range, { includePrerelease: true }) !== expected)
+    check(`所有 peer ${expected ? '接受' : '拒绝'} ${version}`, wrong.length === 0, JSON.stringify(wrong))
+  }
+}
 check('client.inject 不再引用已不存在的 dsh-client-runtime',
   !JSON.stringify(manifest.dsh?.client?.inject ?? []).includes('dsh-client-runtime'),
   JSON.stringify(manifest.dsh?.client?.inject))
 check('peer 里声明了 @deepseek-ai/cosmokit（isVolatile 的来源）',
   manifest.peerDependencies?.['@deepseek-ai/cosmokit'] !== undefined,
   JSON.stringify(Object.keys(manifest.peerDependencies ?? {})))
-check('peer 下限对 0.1.0~0.1.6 仍放行（不制造意外的拒装）',
-  dshPeers.every(([, range]) => String(range).startsWith('>=0.1.0-rc.6')), JSON.stringify(dshPeers))
-
 if (failures.length > 0) {
   console.error('\nsettings 兼容测试失败 ' + failures.length + ' 项：\n - ' + failures.join('\n - '))
   process.exit(1)

@@ -111,8 +111,12 @@ const patchPath = join(workDir, 'cordis.patch.yml')
 const root = new Context()
 
 class TestConfigEditor extends Service {
+  entries() { return [publishedEntry] }
+  async edit(entry, change) {
+    entry.options.config = change(entry.options.config, {})
+  }
   configuration() {
-    return [{ entry: publishedEntry, inherited: {}, override: {} }]
+    return [{ entry: publishedEntry, inherited: {}, override: publishedEntry.options.config }]
   }
   get documentPath() { return patchPath }
 }
@@ -139,7 +143,10 @@ try {
 
   // 构造函数会读 `ctx.root.loader.await()`（0.1.7 用它迁移旧 settings.yaml）；
   // 测试里没有真 loader，给一个立刻 settle 的桩。
-  root.root.loader = { await: () => Promise.resolve() }
+  const owner = Context.root === undefined ? root.root : root[Context.root]
+  owner.loader = { await: () => Promise.resolve() }
+  root.provide('profileContext')
+  root.set('profileContext', { name: 'smoke', home: workDir })
   root.provide('configEditor')
   root.set('configEditor', new TestConfigEditor(root))
   // SettingsForms 的构造函数自己注册成 "settings"（`super(ctx, "settings")`）。
@@ -192,10 +199,8 @@ try {
       } catch (error) {
         updateError = error
       }
-      // 桩不落盘，但 0.1.7 会先校验「字段位于 volatile 之下」再写：非 volatile
-      // 会抛 "is not volatile"。
-      check('update() 不因「字段不可 volatile」被拒',
-        updateError === undefined || !/not volatile/.test(String(updateError?.message)),
+      check('update() 将变更交给配置编辑器',
+        updateError === undefined && publishedEntry.options.config.maxTokens === 4321,
         String(updateError?.message))
     }
   }

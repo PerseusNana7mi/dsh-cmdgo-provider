@@ -200,6 +200,29 @@ check('只发了一次请求', bodies.length === 1, 'requests=' + bodies.length)
 check('已流出的内容没有被重放', seen.length > 0 && partial !== undefined, 'seen=' + seen.length)
 check('错误仍然抛出', partial !== undefined && /Tool result is missing/.test(partial.message), partial && partial.message)
 
+// DSH 0.3 收窄了 LlmError 构造器。自定义码、HTTP 状态和原文都应原样保留。
+console.log('[5] 网关错误在新旧宿主上保留同一份 failure')
+for (const [status, code] of [[403, 'PERMISSION'], [418, 'HTTP_418']]) {
+  bodies = []
+  queue = [new Response(JSON.stringify({ error: { message: 'MODEL_NOT_IN_PLAN' } }), { status })]
+  const error = await collect(makeAdapter([], ['a', 'b']), options).catch(error => error)
+  check(`${code} 保留错误码和 HTTP 状态`,
+    error.failure?.code === code && error.failure.status === status && error.message.includes('MODEL_NOT_IN_PLAN'))
+  check(`${code} 不切号`, bodies.length === 1)
+}
+for (const detail of [
+  { message: 'MODEL_NOT_IN_PLAN' },
+  { message: 'forbidden: MODEL_NOT_IN_PLAN' },
+  { code: 'MODEL_NOT_IN_PLAN', message: 'forbidden' },
+  { code: 'PERMISSION', message: 'forbidden' },
+]) {
+  bodies = []
+  queue = [ndjson([JSON.stringify({ type: 'error', error: detail })])]
+  const error = await collect(makeAdapter([], ['a', 'b']), options).catch(error => error)
+  check('流内套餐权限错误保留 PERMISSION 且只请求一次',
+    error.failure?.code === 'PERMISSION' && bodies.length === 1, JSON.stringify(detail))
+}
+
 globalThis.fetch = realFetch
 
 if (failures.length > 0) {

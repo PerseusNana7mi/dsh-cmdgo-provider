@@ -6,7 +6,7 @@
 
 ## 构建与测试
 
-准备 Node.js、Bun、Bash 和一份含有 `node_modules/@deepseek-ai/` 的兼容 DSH 宿主目录。构建还需要 TypeScript 和 `@types/node`，可以由本项目或宿主提供。
+准备 Node.js、Bun、Bash 和一份含有 `node_modules/@deepseek-ai/` 的兼容 DSH 宿主目录。构建需要 TypeScript 和 `@types/node`。版本范围测试还需要开发依赖 `semver`，按宿主的 `includePrerelease: true` 规则判断。
 
 ```bash
 export DSH_CHECKOUT="/path/to/dsh-host"
@@ -23,13 +23,14 @@ bun run smoke
 
 ### 按改动选择回归测试
 
-`bun run smoke` 串行执行 10 个脚本。开发时可以先运行相关脚本，例如 `node scripts/smoke-repair.mjs`。修改行为时同步补断言，发布前再完整运行上面的三条命令。
+`bun run smoke` 串行执行 11 个脚本。开发时可以先运行相关脚本，例如 `node scripts/smoke-repair.mjs`。修改行为时同步补断言，发布前再完整运行上面的三条命令。
 
 | 修改位置 | 重点验证 | `scripts/` 下的脚本 |
 | --- | --- | --- |
 | `src/protocol.ts`、`src/adapter.ts` | 实际请求体、流式事件、自愈与空回答 | `smoke-protocol.mjs`、`smoke-repair.mjs`、`smoke-empty-turn.mjs` |
 | `src/models.ts` | Go 套餐筛选与覆盖 | `smoke-go-plan.mjs` |
-| `src/index.ts` | 两代设置接口、真实投影、图片读取 | `smoke-settings.mjs`、`smoke-settings-projection.mjs`、`smoke-image-target.mjs` |
+| `src/index.ts` | 设置、真实投影、HTTP 鉴权、凭据校验和卸载 | `smoke-settings.mjs`、`smoke-settings-projection.mjs`、`smoke-routes.mjs` |
+| `src/images.ts`、`src/protocol.ts` | 图片预算、取消、已卸载图片和实际请求体 | `smoke-image-target.mjs` |
 | `src/meter.ts`、`src/request-stats.ts` | 额度变化与缓存聚合 | `smoke-meter.mjs`、`smoke-request-stats.mjs` |
 | `lib/client.js` | 设置页和 HUD 渲染 | `smoke-client.mjs` |
 
@@ -63,7 +64,9 @@ Web 路由的 effect 绑定在 `webServer` 注入回调的上下文中，确保�
 
 ### 图片附件
 
-`attachments.readImageRequest` 先接收 0.2.x 的 `{ width, height, maxBytes }`。若宿主拒绝该参数格式，再尝试 0.1.x 的 `{ maxPixels, maxBytes }`。插件按附件 ID 记住成功的格式，读取后用 `{ type: "image", image: "data:<mime>;base64,…" }` 发送。
+`src/images.ts` 为适配器的 `imageRequestTarget()` 和附件服务的 `readImageRequest()` 生成同一份目标参数。0.1.5 读取 `maxPixels` 和 `maxBytes`，0.1.7 与 0.2 读取宽高和 `maxBytes`，0.3 读取宽高、`maxImageBytes` 和 `imageTargetBytes`。每张图最多 640,000 像素，首选和最大编码大小均为 1 MiB。
+
+已标记 `offloaded` 的图片只发送占位文字。其余图片随请求传递取消信号，成功后以 data URL 发送。读取失败时保留占位说明，按最近 128 个失败附件去重告警。取消请求会停止发送。
 
 切换宿主版本时，先核对版本声明，再核对实际运行时导出和服务方法。工作区旧 peer 的类型检查通过，无法证明新版宿主能加载插件。当前已知限制见[版本兼容性](troubleshooting.md#版本兼容性)。
 

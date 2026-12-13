@@ -18,9 +18,9 @@
 
 ## 版本兼容性
 
-**DSH 0.3.0-rc.1 与插件 0.9.4 不兼容。** 这个组合会在加载前被宿主跳过。即使放行版本检查，插件仍依赖新版已移除的 `assertUsableApiKey`，路由鉴权和图片参数也有变化。保留现有凭据，等待适配版本。重复登录或手动放行版本检查无法解决这些问题。
+**升级 DSH 到 0.3.0-rc.1 后，先核对插件来源。** 社区版源码已适配新版，版本号暂时仍为 `0.9.4`。上游同版本的旧安装包会被宿主跳过。若日志提示版本不兼容或缺少 `assertUsableApiKey`，请使用包含适配修改的社区版构建，保留现有凭据。单改版本声明无法修复接口变化。
 
-0.9.4 的 DSH 依赖声明覆盖 0.1.x（从 `0.1.0-rc.6` 起）和 0.2.x（从 `0.2.0-rc.1` 起）。具体范围见 [package.json](../package.json)。如果使用这些版本，按以下顺序检查。
+社区版保留了 0.1.x、0.2.x 的依赖范围，并从 `0.3.0-rc.1` 起放行 0.3.x。请对照 [package.json](../package.json) 中的 `peerDependencies`，确认六个 DSH 依赖都包含 `^0.3.0-rc.1`。如果仍看不到插件，按以下顺序检查。
 
 1. **确认安装位置并重启**。安装命令写入指定的 profile。桌面端通常使用 `~/.dsh/profiles/desktop/`，Web 端常用 `~/.dsh/profiles/web/`。检查实际运行的 profile 是否包含 `dsh-cmdgo-provider`。
 2. **检查是否停用**。如果曾卸载再重装，查看该 profile 的 `cordis.patch.yml` 中是否有针对 `cmdgo-provider` 的 `disabled: true`。优先在插件管理器中重新启用。
@@ -55,19 +55,21 @@
 | 生成请求报 `INVALID_CREDENTIAL` | 检查密钥是否为空、含非法字符或多余的说明文字，必要时重新授权 |
 | 上游返回 `403 upgrade_required` | 在 Models 中选择 **Command Code Go**，检查是否误用了 OpenAI 兼容端点 |
 | 上游返回 `MODEL_NOT_IN_PLAN` | 换用当前套餐允许的模型。插件不会为此切换账号 |
-| 本地 `/api/cmdgo/*` 返回 `401` 或 `403` | 重新从 DSH 提供的入口打开页面。远程访问时检查受信任主机配置，勿关闭鉴权 |
+| 本地 `/api/cmdgo/*` 返回 `401` 或 `403` | 从 DSH 提供的入口重新打开页面。DSH 0.3 需要所有者会话，远程访问时还要检查受信任主机配置 |
+| 本地 POST 返回 `400` 或 `413` | 请求体需为不超过 64 KiB 的 JSON 对象。无参数时发送 `{}` |
 | 本地 POST 返回 `415` | 使用 `Content-Type: application/json`，详见[接口参考](api.md#本地路由) |
 
 ## 模型读不到图片
 
-两种占位提示对应不同环节，先看原文。
+先根据占位提示判断图片在哪个环节被省略。
 
 | 提示 | 下一步 |
 | --- | --- |
 | `[image omitted because this model accepts text only; …]` | DSH 在发送前已按纯文本处理。换用[支持图片的模型](models.md#发送图片)，检查模型能力是否同步 |
-| `[image omitted: attachment … could not be read]` | 查看 `[cmdgo] 附件` 警告，检查原附件是否可读、宿主是否提供附件服务。每个附件读取失败只告警一次 |
+| `[image omitted to fit request image limits: attachment …]` | 宿主为控制请求大小已卸载这张图片。插件只发送说明。仍需识别时，请重新附图或裁剪关键区域 |
+| `[image omitted: attachment … could not be read]` | 查看 `[cmdgo] 附件` 警告，检查原附件是否可读、宿主是否提供附件服务。插件会合并近期同一附件的重复告警 |
 
-DSH 0.2.x 修改了图片尺寸参数。若所有图片都失败，尤其是出现 `Image request width must be a positive integer`，请确认插件已升级至 0.9.4。参见[上游问题 #12](https://github.com/Ajwyunsx/dsh-cmdgo-provider/issues/12)。
+若所有图片都失败，日志出现 `Image request` 后跟 `width`、`maxPixels`、`maxImageBytes` 或 `imageTargetBytes`，请核对[版本兼容性](#版本兼容性)。旧构建可能缺少该宿主要求的尺寸或字节预算参数。参见[上游问题 #12](https://github.com/Ajwyunsx/dsh-cmdgo-provider/issues/12)。
 
 ## 工具调用中断
 

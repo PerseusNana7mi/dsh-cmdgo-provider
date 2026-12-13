@@ -24,7 +24,7 @@
   "scripts": {
     "build": "bash scripts/build.sh",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "smoke": "node scripts/smoke-protocol.mjs && node scripts/smoke-repair.mjs && node scripts/smoke-go-plan.mjs && node scripts/smoke-request-stats.mjs && node scripts/smoke-meter.mjs && node scripts/smoke-client.mjs && node scripts/smoke-empty-turn.mjs && node scripts/smoke-settings.mjs && node scripts/smoke-settings-projection.mjs && node scripts/smoke-image-target.mjs"
+    "smoke": "node scripts/smoke-protocol.mjs && node scripts/smoke-repair.mjs && node scripts/smoke-go-plan.mjs && node scripts/smoke-request-stats.mjs && node scripts/smoke-meter.mjs && node scripts/smoke-client.mjs && node scripts/smoke-empty-turn.mjs && node scripts/smoke-settings.mjs && node scripts/smoke-settings-projection.mjs && node scripts/smoke-routes.mjs && node scripts/smoke-image-target.mjs"
   },
   "keywords": [
     "dsh",
@@ -51,16 +51,17 @@
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.0.1 <5",
     "@deepseek-ai/cosmokit": ">=1.8.0 <2",
-    "@deepseek-ai/dsh-credentials": ">=0.1.0-rc.6 <0.2.0 || ^0.2.0-rc.1",
-    "@deepseek-ai/dsh-launch-environment": ">=0.1.0-rc.6 <0.2.0 || ^0.2.0-rc.1",
-    "@deepseek-ai/dsh-llm": ">=0.1.0-rc.6 <0.2.0 || ^0.2.0-rc.1",
-    "@deepseek-ai/dsh-settings": ">=0.1.0-rc.6 <0.2.0 || ^0.2.0-rc.1",
-    "@deepseek-ai/dsh-timeout": ">=0.1.0-rc.6 <0.2.0 || ^0.2.0-rc.1",
-    "@deepseek-ai/dsh-util-values": ">=0.1.0-rc.6 <0.2.0 || ^0.2.0-rc.1",
+    "@deepseek-ai/dsh-credentials": ">=0.1.0-rc.6 <0.2.0 || ^0.2.0-rc.1 || ^0.3.0-rc.1",
+    "@deepseek-ai/dsh-launch-environment": ">=0.1.0-rc.6 <0.2.0 || ^0.2.0-rc.1 || ^0.3.0-rc.1",
+    "@deepseek-ai/dsh-llm": ">=0.1.0-rc.6 <0.2.0 || ^0.2.0-rc.1 || ^0.3.0-rc.1",
+    "@deepseek-ai/dsh-settings": ">=0.1.0-rc.6 <0.2.0 || ^0.2.0-rc.1 || ^0.3.0-rc.1",
+    "@deepseek-ai/dsh-timeout": ">=0.1.0-rc.6 <0.2.0 || ^0.2.0-rc.1 || ^0.3.0-rc.1",
+    "@deepseek-ai/dsh-util-values": ">=0.1.0-rc.6 <0.2.0 || ^0.2.0-rc.1 || ^0.3.0-rc.1",
     "@deepseek-ai/schemastery": "^3.18.1"
   },
   "devDependencies": {
     "@types/node": "^22.20.1",
+    "semver": "^7.7.2",
     "typescript": "^5.9.0"
   },
   "repository": {

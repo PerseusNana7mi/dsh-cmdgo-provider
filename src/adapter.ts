@@ -33,6 +33,7 @@ import type {
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { createHash, randomUUID } from 'node:crypto'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
+import { imageRequestTarget } from './images.js'
 import { buildRequest, CC_VERSION, DEFAULT_MAX_TOKENS, eventToChunks, gatewayErrorMessage, gatewayEventHasVisibleOutput, parseEventStream, streamErrorCode, streamErrorText, usageSummary } from './protocol.js'
 import type { CcStreamState, CcUsageSummary, ImageResolver, RequestRepair, CompatibleContentBlock as ContentBlock, CompatibleMessage as Message } from './protocol.js'
 import type { ModelInputModality, ModelPricing } from './models.js'
@@ -178,6 +179,16 @@ function isFailoverError(error: unknown): boolean {
   return error instanceof LlmError && FAILOVER_CODES.has(error.failure.code)
 }
 
+/** 0.3 的构造器只收内置码。网关自定义码（如 PERMISSION）必须原样交给宿主。 */
+function gatewayFailure(message: string, code: string, status?: number): LlmError {
+  const options = status === undefined ? {} : { status }
+  if ('fromFailure' in LlmError && typeof LlmError.fromFailure === 'function') {
+    return LlmError.fromFailure({ message, code, ...options })
+  }
+  // 旧宿主没有 fromFailure，构造器允许任意非空错误码。
+  return new LlmError(message, code as ConstructorParameters<typeof LlmError>[1], options)
+}
+
 /** Default maximum idle interval while an adapter stream read is outstanding. */
 export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000
 /** Default combined request/response context capacity. */
@@ -281,6 +292,11 @@ export class CommandCodeGoAdapter extends LlmAdapter {
 
   override providerRetryPolicy(_provider: string): ResolvedRetryPolicy {
     return this.config.options().retryPolicy
+  }
+
+  // 0.3 在请求前调用它估算图片开销，旧版 LlmAdapter 尚未声明此方法。
+  imageRequestTarget(_provider: string, _model: string, image: { width: number; height: number }) {
+    return imageRequestTarget(image)
   }
 
   /**
@@ -464,7 +480,8 @@ export class CommandCodeGoAdapter extends LlmAdapter {
     apiKey: string,
     repair?: RequestRepair,
   ): AsyncIterable<StreamChunk> {
-    const body = await buildRequest(options, this.config.resolveImage, repair)
+    const body = await buildRequest({ ...options, signal }, this.config.resolveImage, repair)
+    signal.throwIfAborted()
     const payload = JSON.stringify(body)
     const headers: Record<string, string> = {
       'content-type': 'application/json',
@@ -502,10 +519,10 @@ export class CommandCodeGoAdapter extends LlmAdapter {
     if (!response.ok) {
       const raw = await response.text().catch(() => '')
       const message = gatewayErrorMessage(raw) ?? `Command Code API error (HTTP ${response.status})`
-      throw new LlmError(
+      throw gatewayFailure(
         `${message} [model=${options.model}]`,
         httpErrorCode(response.status, raw),
-        { status: response.status },
+        response.status,
       )
     }
     // 网关已接受该 key：清掉账号上的失败记账。
@@ -530,7 +547,7 @@ export class CommandCodeGoAdapter extends LlmAdapter {
       if (event.type === 'error') {
         sawError = true
         const message = streamErrorText(event) ?? 'unknown gateway error'
-        throw new LlmError(
+        throw gatewayFailure(
           `Command Code gateway error: ${message} [model=${options.model}]`,
           streamErrorCode(event, message),
         )

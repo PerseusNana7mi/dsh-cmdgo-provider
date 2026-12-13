@@ -1,150 +1,114 @@
-# AGENTS.md — dsh-cmdgo-provider 开发须知
+# AGENTS.md
 
-CommandCode **Go 套餐**的 DSH 供应商插件：Go 订阅没有 Provider API（OpenAI 兼容端点
-回 403 `upgrade_required`），所有请求必须走 CLI 私有网关 `POST /alpha/generate`。本
-文档是给在这个仓库里干活的 agent 的——下面每一条几乎都对应一个真实 issue 或一次
-真机翻车，改代码前先读完。
+`dsh-cmdgo-provider` 是 CommandCode Go 套餐的 DSH 供应商插件。Go 订阅不支持 OpenAI 兼容的 Provider API（返回 403 `upgrade_required`），所有推理请求走 CLI 私有网关 `POST /alpha/generate`。
 
-## 命令
+---
 
-```bash
-bun run build        # bash scripts/build.sh：tsc → lib/（lib/client.js 是手写 bundle，不经 tsc）
-bun run typecheck    # tsc -p tsconfig.json --noEmit —— 门禁，改动后必须 exit 0
-bun run smoke        # 9 个 scripts/smoke-*.mjs 串行，全部 exit 0 才算过
-```
-没有测试框架：回归全靠 `scripts/smoke-*.mjs`（Node 直跑、自写断言）。**改行为必须
-同步补断言**，`smoke` 绿了才算完；`smoke` 跑的是 `lib/` 产物，所以**先 build 再
-smoke**，只跑 smoke 会测到旧代码。
-
-### 构建环境（本机没有全局 node_modules 时）
-
-`scripts/build.sh` 需要 `DSH_CHECKOUT` 指向一棵含 `@deepseek-ai/*` peer 的宿主树
-（它会把 peer junction 进包内 `node_modules/`，typescript 也从那里找）。本机开发
-可用任意一棵装了 dsh 的树，例如：
+## 命令与构建环境
 
 ```bash
-DSH_CHECKOUT=/path/to/host/node_modules/.. bun run build
+bun run build       # bash scripts/build.sh：tsc 编译 src/ -> lib/（不含手写的 lib/client.js）
+bun run typecheck   # tsc -p tsconfig.json --noEmit（门禁，必须 exit 0）
+bun run smoke       # 串行执行 10 个 scripts/smoke-*.mjs（全部 exit 0 通过）
 ```
 
-注意 `node_modules/@deepseek-ai/` 下的链接**不要提交**，也**不要为了跑测试把
-`cordis`/`dsh-settings` 链到另一棵版本不同的树**——tsc 会看到两份 cordis 类型直接
-报错，运行时也会 realm 错乱。settings 投影测试用 `DSH_HOST_MODULES` 环境变量指向
-宿主树，它会自己临时建链、跑完自己拆。
+- 项目无测试框架，回归验证全部由 `scripts/smoke-*.mjs` 完成。
+- `smoke` 直接加载 `lib/` 产物，**修改 `src/` 后必须先 `build` 再 `smoke`**。
+- `scripts/build.sh` 需要 `DSH_CHECKOUT` 指向含 `node_modules/@deepseek-ai/*` 的 DSH 宿主根目录（自动探测 `/opt/node/lib/node_modules/@deepseek-ai/dsh` 和 `$HOME/.dsh/checkout`），并将 peer 依赖及 `typescript` / `@types/node` 链接（Windows Git Bash 下退化为复制）到包内 `node_modules/`：
 
-## 目录速览
+```bash
+DSH_CHECKOUT=/path/to/dsh-host bun run build
+```
 
-| 文件 | 职责 |
+- `smoke-settings-projection.mjs` 使用真实的 `@deepseek-ai/dsh-settings`，通过 `DSH_HOST_MODULES=/path/to/dsh-host/node_modules` 临时链接并在结束后自动清理；未设置该变量时会打印跳过并 exit 0（属预期行为）。
+- **禁止提交** `node_modules/@deepseek-ai/` 下的链接或副本；也不要手动将 `cordis` / `dsh-settings` 链接到版本不一致的宿主树，否则会引发双份类型报错或运行时 realm 错乱。
+- 若 `bun run` 报 `Cannot find module '@deepseek-ai/...'`，优先检查 `DSH_CHECKOUT` 与本地 `node_modules/@deepseek-ai/*` 链接。
+
+---
+
+## 代码结构
+
+| 路径 | 职责 |
 | --- | --- |
-| `src/protocol.ts` | 网关请求信封与 NDJSON 事件流解析（**最大也最容易出事的一块**） |
-| `src/adapter.ts` | `LlmAdapter`：流式传输、账号故障转移、历史自愈、空回合守卫 |
-| `src/index.ts` | 插件装配：settings 两代契约、供应商注册、HTTP 路由、额度 HUD 数据 |
-| `src/models.ts` | 公开目录扫描 + Go 档位两层判定 + 官方目录的费率解析 |
-| `src/prefs.ts` | 用户偏好（模型可见性黑名单 + HUD 开关 + 配色方案），落 `~/.dsh/cmdgo-prefs.json`；落盘走 `this.writing` 串行链 |
-| `src/pool.ts` | 多账号池（round-robin / 冷却 / 收编） |
-| `src/usage.ts` / `meter.ts` / `request-stats.ts` | 额度、调用计量、缓存台账（纯只读聚合） |
-| `src/oauth.ts` | `cmd login` 的 OAuth 提取（本机回调服务器） |
-| `lib/client.js` | 手写 `__ModuleLoader__` bundle（浏览器端 HUD），**不经 tsc**，改它要同步 `scripts/smoke-client.mjs` |
+| `src/protocol.ts` | 网关请求信封构建、工具调用配对、NDJSON 事件流解析与错误映射 |
+| `src/adapter.ts` | `CommandCodeGoAdapter`：流式传输、账号故障转移、请求形状自愈、空回合守卫 |
+| `src/index.ts` | 插件装配：settings 两代契约、供应商注册、图像附件解析、`/api/cmdgo/*` 路由 |
+| `src/models.ts` | 公开目录扫描、Go 档位两层筛选、官方目录 effort/费率/模态解析 |
+| `src/prefs.ts` | 用户偏好（模型黑名单、HUD 开关、主题），串行落盘至 `~/.dsh/cmdgo-prefs.json` |
+| `src/pool.ts` | 多账号池（轮询、冷却、旧凭据收编） |
+| `src/usage.ts` / `meter.ts` / `request-stats.ts` | 额度读取、单次调用计量、会话级缓存命中台账 |
+| `src/oauth.ts` | `cmd login` OAuth 回调提取（本机临时 HTTP 服务） |
+| `lib/client.js` | 手写 `__ModuleLoader__` 浏览器端 bundle（设置页与额度 HUD），**不经 tsc** |
+| `scripts/smoke-*.mjs` | 10 个独立冒烟脚本 |
+| `docs/` | 用户与开发文档（排错条目位于 `docs/troubleshooting.md`） |
 
-## 硬性约束（违反 = 出过真 issue）
+---
 
-1. **工具调用/结果必须严格双射**（#5）：assistant 里每个 `tool-call` 恰好一条同 id
-   结果，反之亦然。历史压缩/工具中断会制造孤儿，序列化前必须丢（`ToolPairing`）。
-   网关对坏形状是硬错误，且坏形状会**每轮重发**，会话永久卡死。
-2. **DSH 0.2.x 的历史带独立 `role: 'tool'` 消息**（#10）：配对前先归一化成内部
-   user + tool-result 表示，否则结果被降级成 user 文本、有效调用被当孤儿删掉，
-   模型看到坏历史就提前收尾。旧版嵌套 `tool-result` 块也要继续兼容。
-3. **半截回答绝不重放**：流一旦产出 chunk，错误只能如实上抛，不能换账号重试
-   （`stream()` 里 `yielded` 守卫）。自愈重试用**同一个账号**（不烧别的号），
-   真正的账号故障转移才换号。
-4. **只修「这一轮真的发出去的调用」**（#5）：网关点名的 id 不在请求里时不要自愈
-   重发，纯烧额度。
-5. **reasoning 不算「可见输出」**（#9）：只有 reasoning、没有正文也没有工具调用的
-   回合要抛 `EMPTY_RESPONSE`（宿主默认可重试码里有它）。但**已经流出的 reasoning
-   保留**（真实内容不回收），**用量照常上报**（那一轮网关确实计费了）。
-6. **错误分类决定是否烧额度**（#5/#6）：`INVALID_REQUEST` / `PERMISSION` /
-   `CONTEXT_WINDOW_EXCEEDED` 绝不能进 `FAILOVER_CODES`——必然失败的请求换号重试
-   只会白烧别的账号。网关的 error 事件是流的真实终止原因，别把它盖成
-   "stream ended without finish-step"。
-7. **`x-session-id` 必须是官方 `sess_<16 hex>` 形状且按会话稳定**（#6）：同一对话
-   复用同一 id（缓存亲和），不同对话互不串味。请求指纹（UA / x-command-code-version
-   / x-cli-environment / x-taste-learning / x-project-slug）对齐官方 CLI v1.31.0，
-   改任何一个都可能被网关识别。
-8. **HTTP 路由必须带浏览器信任闸门**：`/api/cmdgo/*` 优先复用 `connection` 服务的
-   `requestRejection`，缺席时用 `browserTrustRejection()` 兜底；POST 只收 JSON
-   Content-Type。这套路由此前无鉴权，恶意页面能跨站触发扣额度的操作。
-9. **effect 挂在注入回调的作用域 ctx 上**（0.1.2 教训）：挂外层 ctx 时 entry 移除
-   不触发 disposer，路由会变成清不掉的孤儿。
-10. **CSS 选择器必须按真实 DOM 结构写，并用渲染树验证**：`lib/client.js` 里
-    `<select>` 的样式曾经挂在 `.cmdgo-search select` 下，而 select 实际是
-    `.cmdgo-search` 的**兄弟**（同在 `.cmdgo-filter` 里）—— 整段 `appearance:none`
-    + 自绘箭头静默失效，下拉框一直是原生外观，谁都没发现。只 grep CSS 文本的
-    断言测不出这种事，`smoke-client.mjs` 现在会真实渲染一次设置页再校验结构。
-11. **改配色只许动深色块，浅色取值视为冻结**：`--cmdgo-*` 的浅色值必须与改造前
-    逐条相等（`smoke-client.mjs` 用 WCAG 相对亮度逐对校验）。深色是新增的一套，
-    每段文字对各自底色都必须过 AA。
-12. **组件里所有 Hook 必须在第一个条件 `return` 之前**：`QuotaHudPill` 曾把
-    `if (hud.provider !== PROVIDER) return null` 插在两个 Hook 中间，首帧 provider
-    未知只走 2 个 Hook、effect 写入后走 3 个，React 抛
-    `Rendered more hooks than during the previous render`，**连带整块输入区渲染中断**
-    （表现为模型选择器点不动），装上插件第一次加载就触发。`smoke-client.mjs` 用静态
-    断言兜底：`QuotaHudPill` 第一个 `return` 之后不允许再出现任何 `React.useXxx`。
-    桩里的 `useEffect` 是立即执行、不计数 Hook，测不出"数量变化"——这类问题只有
-    真实渲染器（react-test-renderer）或静态断言能拦。
-13. **偏好落盘必须串行**：`prefs.persist()` 是「写临时文件 + rename」两步，并发保存
-    各自 rename、后完成者赢，会把用户先做的操作覆盖回去（30 次双写里稳定复现 5–10 次）。
-    现在整段 read-modify-write 挂在 `this.writing` 链尾，且单个任务失败不污染后续。
-    payload 在**轮到写时**才生成，不在入队时固化。
-14. **批量操作期间要封住单行**：批量走「逐个 POST」的循环，`modelBusy === '*'` 不等于
-    任何 id，若不加 `disabled` 就会叠进新的单行请求，落盘顺序和点击顺序不一致；
-    同时 `toggleModel` 用 `inflightModels` 做同步去重（`modelBusy` 是 state，
-    快速双击时第二次点击在它生效前就进来了）。
+## 强制约束
 
-## 版本兼容（最容易踩的坑）
+以下规则对应已知故障模式或协议硬要求，改动时不得违反。
 
-本插件的 dev type-peer 是**旧版** `dsh-llm`（见 `node_modules/` 链接），而线上宿主
-可能是 0.1.5 ~ 0.2.x 任何一代。**类型按旧 peer 解析 ≠ 运行时只跑旧宿主**：
+### 协议与流式处理（`src/protocol.ts` / `src/adapter.ts`）
 
-- **settings 两代契约**（#8）：0.1.5/0.1.6 有 `settings.installSection`，
-  0.1.7+ 删掉了它、改成 `configure({ auto: false })` + schema 上的 volatile 投影，
-  命名空间键从插件自报的 `NS` 变成 **loader entry id**（`ctx.fiber.entry?.options.id`）。
-  运行时按方法存在性分派，两个方法都写成可选。**installSection 的 throw 会被
-  cordis 的 inject 回调静默吞掉**——设置页整块消失、stderr 无输出，用户不可能自己
-  定位，所以任何「拿不到就跳过」的分支都要留下 error/warn 日志。
-- **volatile 需要 `@deepseek-ai/schemastery` 3.18.3+**：3.18.2 及更早没有运行时。
-  按能力探测（`typeof schema.volatile === 'function'`），别按 peer 最低版假设。
-  volatile 字段解析出来是 `{ get() }` 持有器，用
-  `Symbol.for('cosmokit.volatile.write')` 判定（跨 realm/ESM-CJS 共享），**不要
-  静态 import cosmokit**（可选 peer 缺席时不该让插件链接失败）。
-- **`loader/volatile-update` 事件**：0.1.7 的 volatile 快照是原地更新的稳定引用，
-  按 config 对象身份做键的缓存永远不会自己失效。监听这个事件才能让「设置页改了
-  值要生效」成立。事件名按字符串写（旧宿主的类型表里没有它）。
-- **peer 范围**：`>=0.1.0-rc.6 <0.2.0 || ^0.2.0-rc.1`。两个 semver 坑记牢：
-  预发布版本**小于**同号稳定版（`>=0.1.7` 会拒掉 `0.1.7-rc.2`，下限要写
-  `>=0.1.7-rc.1`）；上限 `<0.2.0` 会在 0.2.0 稳定版发布时**拒装**（rc 时代反而能装，
-  定时炸弹）。`dsh-app-boot` 只检查 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*`
-  两类 peer，判定带 `includePrerelease: true`。
-- **类型收窄时的版本边界**：`options.messages` 在旧 peer 下没有 `role: 'tool'`，
-  直接 `message.role === 'tool'` 会被 tsc 判成不可达（TS2367）。在跨版本的那一处
-  显式 cast（叠加可选字段），并让归一化的输入输出都用放宽的本地视图。
+1. **工具调用与结果严格双射**：序列化前通过 `ToolPairing` 剔除孤儿 `tool-call`、孤儿 `tool-result` 与重复 ID，被剔除结果中嵌套的图片同步丢弃。
+2. **工具结果连续发送**：并行工具调用附带图片或文本时，必须先输出连续的 `tool` 消息，再输出延后的 `user` 消息（`buildRequest()` 中的 `deferred` 队列），避免打断配对触发网关报错。
+3. **兼容独立 `role: 'tool'` 消息**：配对前将 DSH 0.2.x 的独立 `role: 'tool'` 消息归一化为内部 `user` + `tool-result` 形态，同时保留对旧版嵌套 `tool-result` 的兼容。
+4. **半截回答禁止重放**：`stream()` 一旦产出任意 chunk（`yielded = true`），后续错误必须直接上抛，不得切号重试或自愈重发。
+5. **自愈与故障转移隔离**：
+   - 形状自愈仅针对本轮请求中实际声明过的 `tool-call` ID，且**复用同一账号**（不消耗故障转移次数，最多 4 次）。
+   - `INVALID_REQUEST`、`PERMISSION`、`CONTEXT_WINDOW_EXCEEDED` **禁止**加入 `FAILOVER_CODES`（仅 `AUTH` / `RATE_LIMIT` / `SERVER` / `TRANSPORT` 允许切号）。
+   - 网关流内的 `error` / `abort` 事件必须作为真实终止原因抛出，不得被掩盖为 `STREAM_CLOSED`。
+6. **空回合守卫**：仅含 `reasoning-delta`、无非空正文也无 `tool-call` 的回合，在终态到达时必须抛出 `EMPTY_RESPONSE`；已流出的 reasoning 保留，用量照常上报。
+7. **CLI 请求指纹与会话 ID**：
+   - 请求头（`User-Agent: commandcode/<ver>`、`x-command-code-version`、`x-cli-environment: production`、`x-taste-learning: false`、`x-project-slug: dsh-cmdgo`）对齐官方 CLI `1.31.0`，`User-Agent` 版本与 `x-command-code-version` 保持一致。
+   - `x-session-id` 必须为 `sess_<16 位小写十六进制>`，按 harness `sessionId` 稳定派生（无 `sessionId` 时退回进程级常量）。
 
-## 门禁与验证习惯
+### 宿主装配与安全（`src/index.ts` / `src/prefs.ts`）
 
-- 改 `src/protocol.ts` / `src/adapter.ts`：必跑 `smoke-protocol`、`smoke-repair`、
-  `smoke-empty-turn`；动到请求形状时用**假的 fetch**（参照 `smoke-repair.mjs` 的
-  `ndjson()` + `queue` 模式）断言网关实际收到的 body，而不是断言自己刚写的代码。
-- 改 settings / 装配：`smoke-settings`（六种宿主装配的桩）+
-  `smoke-settings-projection`（真实 `dsh-settings.describe()`，需
-  `DSH_HOST_MODULES`，缺席自动跳过）。
-- 改 `lib/client.js`（HUD）：`smoke-client`（React/DOM 桩）。它是手写 bundle，
-  tsc 管不到，别指望编译器帮你。
-- **发布前**：`bun run build && bun run typecheck && bun run smoke` 三条全绿再动
-  版本号。版本号只改 `package.json`（发版由维护者 pack/publish）。
-- 修 issue 时在 commit message 里带上 issue 号与机制（现有 git log 是范例风格），
-  README 的「排错」节同步补条目——用户是照那个清单自救的。
+8. **HTTP 路由信任闸门**：`/api/cmdgo/*` 优先调用 `connection.requestRejection()`，服务缺席时回退 `browserTrustRejection()`；所有 `POST` 路由强制校验 `Content-Type: application/json`。
+9. **Effect 作用域绑定**：`ctx.inject()` 回调内的 `effect` 必须挂在回调参数的作用域 `ctx`（如 `sctx` / `settingsCtx`）上，不得挂在外层 `ctx`，否则卸载时不会清理路由或配置注册。
+10. **偏好串行落盘**：`CmdgoPrefs.persist()` 的「临时文件 + `rename`」必须串行挂在 `this.writing` 链尾，在真正轮到写入时（`writeNow()`）才生成 payload；单次失败需在链上隔离，避免阻塞后续保存。
 
-## 已知环境噪音（不是你的 bug）
+### 前端 Bundle（`lib/client.js`）
 
-- `tsconfig.json` 的 `paths` 指向 `node_modules/@deepseek-ai/*`，链接缺失时
-  `bun run` 会报 `Cannot find module`——先修 `DSH_CHECKOUT` 再跑。
-- `smoke-settings-projection.mjs` 没给 `DSH_HOST_MODULES` 时打印「跳过」并 exit 0，
-  这是设计行为（可选依赖），不是测试挂了。
+11. **Hook 调用顺序**：组件内所有 `React.use*` 必须位于第一个条件 `return` 之前（`smoke-client.mjs` 对 `QuotaHudPill` 做静态断言，因桩环境不校验 Hook 计数）。
+12. **CSS 选择器与 DOM 一致**：样式选择器必须匹配实际渲染树（例如 `.cmdgo-filter select`，而非 `.cmdgo-search select`），修改后通过 `smoke-client.mjs` 的渲染树断言验证。
+13. **主题配色约束**：浅色 `--cmdgo-*` 变量视为冻结；深色覆盖块（`.cmdgo[data-cmdgo-theme=dark]`）必须覆盖全部浅色变量、将 `color-scheme` 设为 `dark`，且所有文字/背景组合达到 WCAG AA（对比度 ≥ 4.5）并不低于 `min(浅色对比度, 7)`。
+14. **批量与单行防重入**：批量开关期间（`modelBusy === '*'`）需禁用所有单行开关；`toggleModel` 需用 `inflightModels` ref 做同步去重，防止双击竞态。
+
+---
+
+## 跨版本兼容（DSH 0.1.x / 0.2.x）
+
+工作区 dev peer 指向旧版 `dsh-llm`，typecheck 通过不代表运行时兼容新版宿主。当前 `peerDependencies` 面向 DSH 0.1.x 与 0.2.x（尚不支持 0.3.x）。
+
+| 兼容点 | 差异与处理方式 |
+| --- | --- |
+| **Settings 两代契约** | 0.1.5/0.1.6 使用 `settings.installSection`（自报 `NS`）；0.1.7+ 删除该方法，改为 `settings.configure({ auto: false }, ctx.fiber)` + volatile 表单投影，命名空间为 loader `entry.options.id`（`settingsNamespace()`）。运行时按方法存在性分派；`inject` 回调内的异常会被 cordis 静默吞掉，跳过或缺失分支必须输出 `warn`/`error` 日志。 |
+| **Volatile 与 Cosmokit** | `.volatile()` 仅存在于 `@deepseek-ai/schemastery` 3.18.3+，按实例方法存在性探测。volatile 字段运行时为 `{ get() }` 持有器，用 `Symbol.for('cosmokit.volatile.write')` 解引用，**禁止静态 import `@deepseek-ai/cosmokit`**。 |
+| **`loader/volatile-update`** | 0.1.7+ 的 volatile 配置原地更新、引用不变，按字符串监听 `loader/volatile-update` 以刷新缓存和重试策略注册。 |
+| **图像附件请求形状** | `attachments.readImageRequest` 在 0.2.x 要求 `{ width, height, maxBytes }`（几何需与宿主 `requestImageDimensions()` 一致），在 0.1.x 要求 `{ maxPixels, maxBytes }`。先试新形状，仅在 `Image request (width\|height\|maxBytes)` 报错时回退旧形状，按 `attachmentId` 缓存；读取失败按 `attachmentId` 记一次 `warn` 日志，由协议层降级为占位文字。 |
+| **旧 Peer 类型边界** | 旧 `dsh-llm` 类型不含 `role: 'tool'`，跨版本处显式 cast；`CallId`（≤ 0.1.1）在 0.1.2 改名为 `ToolCallId`，禁止静态导入，从 `StreamChunk` 推导 `ToolCallChunkId`。 |
+| **Peer 范围写法** | 保持 `>=0.1.0-rc.6 <0.2.0 \|\| ^0.2.0-rc.1`。semver 中预发布版小于同号稳定版（下限需带 `-rc`），上限 `<0.2.0` 会在 0.2.0 正式版拒装；`dsh-app-boot` 检查 `@deepseek-ai/dsh*` 时启用 `includePrerelease: true`。 |
+
+---
+
+## 测试与维护建议
+
+### 按改动选择回归脚本
+
+改动行为时应同步补充对应脚本的断言，提交或发布前跑全套 `build && typecheck && smoke`。
+
+| 修改文件 | 重点脚本 |
+| --- | --- |
+| `src/protocol.ts`、`src/adapter.ts` | `smoke-protocol.mjs`、`smoke-repair.mjs`、`smoke-empty-turn.mjs` |
+| `src/models.ts` | `smoke-go-plan.mjs` |
+| `src/index.ts` | `smoke-settings.mjs`、`smoke-settings-projection.mjs`、`smoke-image-target.mjs` |
+| `src/meter.ts`、`src/request-stats.ts` | `smoke-meter.mjs`、`smoke-request-stats.mjs` |
+| `lib/client.js` | `smoke-client.mjs` |
+
+### 实践约定
+
+- 涉及网关请求体或重试逻辑的测试，优先参照 `smoke-repair.mjs` 用假 `fetch` + 响应队列捕获实际发出的请求体，而非仅测内部辅助函数。
+- 发布前确认 `bun run build && bun run typecheck && bun run smoke` 全部通过；版本号仅修改 `package.json`。
+- 修复用户可感知的故障时，同步补充 `docs/troubleshooting.md` 对应条目；commit message 建议标明 issue 号与根因机制。

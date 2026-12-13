@@ -1,26 +1,13 @@
-/**
- * 附件请求形状兼容的本地测试（issue #12）。
- *
- * dsh 0.2.x 的 `attachments.readImageRequest(ref, target, signal)` 第二参数是
- * `ImageRequestTarget`（`{ width, height, maxBytes }`），实现第一行就是
- * `validateTarget()`：三个字段都必须是正整数，缺 `width`/`height` 直接抛
- * `AttachmentError`。而插件此前传的是 0.1.x 的 policy 形状
- * `{ maxPixels, maxBytes }`——于是 0.2.x 上**100% 图片、所有模型、无日志**地
- * 降级成 `[image omitted: … could not be read]`，视觉全灭。
- *
- * 场景：
- *   1. 0.2.x 宿主：传给 `readImageRequest` 的必须是含正整数 width/height/maxBytes
- *      的 target，几何与宿主 `requestImageDimensions()` 逐位一致，且真拿到图片；
- *   2. 0.1.x 宿主：新形状被拒后回退旧 policy 形状，图片同样送达；
-   3. 形状按 attachmentId 记忆，不每次试错；
-   4. 非形状错误（附件真坏了）不回退、只读一次；
-   5. 失败时 resolver 侧留下 warn 日志（每个 attachmentId 一次），不再静默；
-   6. 附件服务缺席时仍返回 undefined（协议层给占位文字）。
- *
- * 用法：node scripts/smoke-image-target.mjs
- */
+/** 附件投影、已卸载图片和最终网关请求体（issue #12）。 */
+import { isDeepStrictEqual } from 'node:util'
+import { apply, CommandCodeGoAdapter } from '../lib/index.js'
 
-import { apply } from '../lib/index.js'
+const requests = []
+globalThis.fetch = async (url, init) => {
+  if (!String(url).endsWith('/alpha/generate')) return new Response('offline', { status: 503 })
+  requests.push(JSON.parse(init.body))
+  return new Response('{"type":"text-delta","text":"ok"}\n{"type":"finish-step","finishReason":"stop"}\n')
+}
 
 const failures = []
 const check = (label, ok, extra) => {
@@ -147,33 +134,23 @@ check('竖图走高度分支且与宿主几何一致',
   seen[0].shape.width === wantVertical.width && seen[0].shape.height === wantVertical.height,
   JSON.stringify(seen[0].shape) + ' vs ' + JSON.stringify(wantVertical))
 
-/* ---------- [2] 0.1.x 宿主：新形状被拒 → 回退 policy ---------- */
-console.log('[2] dsh 0.1.x 宿主：validateTarget 拒新形状 → 回退 { maxPixels, maxBytes }')
+console.log('[2] dsh 0.1.5-rc.3：直接读取 maxPixels/maxBytes')
 const seenLegacy = []
-const attachments010 = {
+const p2 = await makePlugin({
   async readImageRequest(ref, shape) {
     seenLegacy.push(shape)
-    // 0.1.x 的 validatePolicy：认 maxPixels/maxBytes，不认 width/height。
-    if (!Number.isSafeInteger(shape.maxPixels) || shape.maxPixels <= 0) {
-      throw new Error(`Image request width must be a positive integer. (INVALID_ATTACHMENT_REF)`)
+    for (const key of ['maxPixels', 'maxBytes']) {
+      if (!Number.isSafeInteger(shape[key]) || shape[key] <= 0) {
+        throw new Error(`Image request ${key} must be a positive integer.`)
+      }
     }
     return { data: new Uint8Array([4, 5]), mediaType: 'image/jpeg' }
   },
-}
-const p2 = await makePlugin(attachments010)
+})
 const resolve2 = resolverOf(p2.adapter)
 const dataUrl2 = await resolve2(imageBlock('sha256:dddddddddddddddd', 4000, 3000))
-check('0.1.x 宿主上图片同样读到', typeof dataUrl2 === 'string' && dataUrl2.startsWith('data:image/jpeg;base64,'),
-  String(dataUrl2).slice(0, 40))
-const last = seenLegacy.at(-1)
-check('回退后的形状是旧 policy（maxPixels/maxBytes）',
-  last !== undefined && last.maxPixels === POLICY.maxPixels && last.maxBytes === POLICY.maxBytes,
-  JSON.stringify(last))
-seenLegacy.length = 0
-await resolve2(imageBlock('sha256:dddddddddddddddd', 4000, 3000))
-check('回退只发生一次（第二次调用直接走缓存的旧形状）',
-  seenLegacy.length === 1 && seenLegacy[0].maxPixels === POLICY.maxPixels,
-  'calls=' + seenLegacy.length + ' last=' + JSON.stringify(seenLegacy.at(-1)))
+check('0.1.5 首次读取成功且预算一致', dataUrl2 === 'data:image/jpeg;base64,BAU=' &&
+  seenLegacy.length === 1 && seenLegacy[0].maxPixels === POLICY.maxPixels && seenLegacy[0].maxBytes === POLICY.maxBytes)
 
 /* ---------- [3] 非形状错误：不回退，只读一次 ---------- */
 console.log('[3] 非形状错误（附件真坏了）：不回退')
@@ -201,11 +178,12 @@ check('失败时 resolver 不给 dataUrl（协议层将给占位文字）', url3
 
 /* ---------- [4] 失败要留痕：warn 日志，每个 attachmentId 一次 ---------- */
 console.log('[4] 失败不再静默：warn 日志（每个 attachmentId 一次）')
-const logs4 = p3.logs.filter(([level]) => level === 'warn')
+const imageWarnings = plugin => plugin.logs.filter(([level, args]) => level === 'warn' && args[0].includes('附件'))
+const logs4 = imageWarnings(p3)
 check('失败留下 warn 日志且带原始 message', logs4.length === 1 && /attachment file is missing/.test(String(logs4[0][1].join(' '))),
   JSON.stringify(logs4))
 await resolve3(imageBlock('sha256:eeeeeeeeeeeeeeee', 1000, 800)).catch(() => {})
-const logs4b = p3.logs.filter(([level]) => level === 'warn')
+const logs4b = imageWarnings(p3)
 check('同一 attachmentId 只告警一次（重试不刷屏）', logs4b.length === 1, 'warns=' + logs4b.length)
 
 /* ---------- [5] 附件服务缺席：undefined（协议层占位） ---------- */
@@ -231,6 +209,75 @@ check('请求里没有裸 image part（坏图不进请求）', !userParts.some((
 check('请求里有占位文字（与 #12 现象一致，但现在日志能定位）',
   userParts.some((part) => typeof part === 'string' && part.includes('[image omitted: attachment sha256:eeeeeeeeeeeeeeee')),
   JSON.stringify(userParts).slice(0, 160))
+
+console.log('[7] dsh 0.3：估算、实际编码和假网关收包')
+const seen03 = []
+const p7 = await makePlugin({
+  async readImageRequest(ref, target, signal) {
+    seen03.push({ ref, target, signal })
+    for (const key of ['width', 'height', 'maxImageBytes', 'imageTargetBytes']) {
+      if (!Number.isSafeInteger(target[key]) || target[key] <= 0) {
+        throw new Error(`Image request ${key} must be a positive integer.`)
+      }
+    }
+    if (target.imageTargetBytes > target.maxImageBytes) throw new Error('imageTargetBytes exceeds maxImageBytes')
+    return { data: Uint8Array.of(seen03.length), mediaType: 'image/png' }
+  },
+})
+const send = async (plugin, messages, signal) => {
+  const adapter = new CommandCodeGoAdapter({
+    options: plugin.adapter.config.options,
+    resolveApiKey: async () => 'test',
+    resolveImage: resolverOf(plugin.adapter),
+  })
+  for await (const _ of adapter.stream({ provider: 'commandcode', model: 'test', messages, signal })) {}
+  return requests.at(-1).params.messages
+}
+const main = imageBlock('main', 4000, 3000)
+const old = { ...imageBlock('offloaded', 3000, 500), offloaded: true }
+const call = id => ({ type: 'tool-call', id, name: 'read_image', arguments: '{}' })
+const wire = await send(p7, [
+  { role: 'user', content: [main, old] },
+  { role: 'assistant', content: [call('a'), call('b')] },
+  { role: 'tool', toolCallId: 'a', content: [imageBlock('a', 80, 120)] },
+  { role: 'tool', toolCallId: 'b', content: [imageBlock('b', 1600, 1200), old] },
+])
+check('普通图和工具图各读一次，均收到取消信号', seen03.map(r => r.ref.attachmentId).join() === 'main,a,b' &&
+  seen03.every(r => r.signal instanceof AbortSignal))
+check('实际预算和适配器估算逐项相同', seen03.every(({ ref, target }) =>
+  target.maxImageBytes === POLICY.maxBytes && target.imageTargetBytes <= target.maxImageBytes &&
+  isDeepStrictEqual(target, p7.adapter.imageRequestTarget('commandcode', 'test', ref))))
+check('连续工具结果之后才发送图片', wire.map(m => m.role).join() === 'user,assistant,tool,tool,user,user')
+const parts = wire.flatMap(m => m.content)
+check('网关收到三张图片，内容和顺序正确', isDeepStrictEqual(
+  parts.filter(p => p.type === 'image').map(p => p.image),
+  ['data:image/png;base64,AQ==', 'data:image/png;base64,Ag==', 'data:image/png;base64,Aw==']))
+check('用户和工具中的已卸载图片都有占位说明', parts.filter(p => p.text?.includes('offloaded')).length === 2)
+seen03.length = 0
+const onlyOld = await send(p7, [{ role: 'user', content: [old] }])
+check('仅有已卸载图时零读取、零图片字节', seen03.length === 0 &&
+  typeof onlyOld[0].content === 'string' && onlyOld[0].content.includes('offloaded') && !JSON.stringify(onlyOld).includes('base64'))
+
+console.log('[8] 读图时取消，不降级、不发送、不刷告警')
+const controller = new AbortController()
+let readSignal
+const p8 = await makePlugin({
+  async readImageRequest(_ref, _target, signal) {
+    readSignal = signal
+    controller.abort()
+    signal.throwIfAborted()
+  },
+})
+const beforeAbort = requests.length
+const aborted = await send(p8, [{ role: 'user', content: [main] }], controller.signal).catch(error => error)
+check('调用方取消传到附件服务，宿主收到 ABORTED', readSignal?.aborted && aborted.failure?.code === 'ABORTED')
+check('取消时不请求网关且不告警', requests.length === beforeAbort && imageWarnings(p8).length === 0)
+
+console.log('[9] 读图错误去重记录有容量上限')
+for (let i = 0; i < 128; i++) await resolve3(imageBlock('bad-' + i, 2, 2)).catch(() => {})
+const warnings = imageWarnings(p3).length
+await resolve3(imageBlock('sha256:eeeeeeeeeeeeeeee', 1000, 800)).catch(() => {})
+check('最早的记录被淘汰后，重读失败可再次提示', imageWarnings(p3).length === warnings + 1)
 
 if (failures.length > 0) {
   console.error('\n附件形状测试失败 ' + failures.length + ' 项：\n - ' + failures.join('\n - '))

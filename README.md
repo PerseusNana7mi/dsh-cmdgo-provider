@@ -4,8 +4,8 @@
 
 Go 订阅通过 Command Code 的 CLI 网关生成回答。直接把它配置为 OpenAI 兼容供应商，可能会收到 `403 upgrade_required`。
 
-> [!WARNING]
-> **插件 0.9.4 尚不支持 DSH 0.3.0-rc.1。** 当前版本面向 DSH 0.1.x 和 0.2.x。已升级的用户请先看[版本兼容性](docs/troubleshooting.md#版本兼容性)，无需重新登录或清空账号池。
+> [!NOTE]
+> **DSH 0.3.0-rc.1** 的适配已加入社区版源码，尚未单独发版。上游 0.9.4 安装包仍会被新版宿主跳过。请先核对[版本兼容性](docs/troubleshooting.md#版本兼容性)，无需重新登录或清空账号池。
 
 ## 快速开始
 

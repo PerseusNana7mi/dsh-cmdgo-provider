@@ -20,9 +20,10 @@
  * @module cmdgo
  */
 
+import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { assertUsableApiKey, LlmError, resolveRetryPolicy, RetryPolicySchema } from '@deepseek-ai/dsh-llm'
+import { LlmError, resolveRetryPolicy, RetryPolicySchema } from '@deepseek-ai/dsh-llm'
 import type { RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
@@ -45,7 +46,7 @@ import { RequestStats } from './request-stats.js'
 import type { RequestStatsView } from './request-stats.js'
 import { CmdgoPrefs, isCmdgoThemePreference, type CmdgoThemePreference } from './prefs.js'
 import type { GoModel } from './models.js'
-import type { ImageResolver } from './protocol.js'
+import { createImageResolver, type ImageAttachmentService } from './images.js'
 
 export {
   CommandCodeGoAdapter,
@@ -90,96 +91,73 @@ const DEFAULT_API_KEY_ENV = 'COMMANDCODE_API_KEY'
 const DEFAULT_BASE_URL = 'https://api.commandcode.ai'
 /** 目录扫描周期；模型列表稳定，慢轮询足够。 */
 const REFRESH_MS = 15 * 60 * 1000
-
-/** 请求图像投影预算（与 dsh 内置 provider 同量级：0.64 MP / 1 MiB）。 */
-const DEFAULT_REQUEST_IMAGE_PIXELS = 640_000
-const DEFAULT_REQUEST_IMAGE_BYTES = 1024 * 1024
 /** 实时模态注册表最多多久重拉一次（2.5 MB，只在目录出现未知模型时才拉）。 */
 const MODALITY_REFRESH_MS = 6 * 60 * 60 * 1000
 
-/**
- * 附件服务的结构契约。只用到读取请求图像这一个方法，因此按结构声明而不是
- * 新增 peer 依赖（`attachments` 是可选服务，缺席时图片降级为占位文字）。
- * `ctx.get()` 的返回类型是 any，所以这里显式断言，避免接口沦为死代码。
- */
-interface ImageAttachmentRefLike {
-  attachmentId: string
-  mediaType: string
-  bytes: number
-  width: number
-  height: number
-}
-
-/**
- * `readImageRequest` 的第二参数按宿主版本有**两种形状**（issue #12）：
- *
- * - dsh 0.1.x：`ImageRequestPolicy`（`{ maxPixels, maxBytes }`）——宿主自己拿
- *   ref 的宽高算投影尺寸；
- * - dsh 0.2.x：`ImageRequestTarget`（`{ width, height, maxBytes }`）——路由方
- *   （也就是本插件）必须先算好目标尺寸再要图，缺 `width`/`height` 会被
- *   `validateTarget()` 直接抛错。
- *
- * 两种形状的字段都是必填的正整数，这里按并集声明，运行时按「先试新形状、
- * 失败回退旧形状」处理（见 `readRequestImage`）。
- */
-interface ImageRequestShape {
-  maxPixels?: number
-  maxBytes?: number
-  width?: number
-  height?: number
-}
-
-interface ImageAttachmentService {
-  readImageRequest(
-    ref: ImageAttachmentRefLike,
-    shape: ImageRequestShape,
-    signal: AbortSignal | undefined,
-  ): Promise<{ data: Uint8Array; mediaType: string }>
-}
-
-/**
- * 宿主 0.1.x `requestImageDimensions()` 的内联副本（`@deepseek-ai/dsh-attachment`
- * 的 request-projection 纯函数）：保纵横比的整数投影，收敛到 `maxPixels` 以内、
- * 不放大。与宿主逐位一致很重要——0.2.x 把 target 的宽高与字节预算一起哈希进
- * 缓存变体身份（`requestImageVariantId`），尺寸算得不同只会多生成一份缓存变体；
- * 而超出像素预算可能被宿主的 `assertImagesFit` 判成需要 offload。所以这里复刻
- * 算法而不是「差不多就行」。
- */
-function requestImageDimensions(
-  width: number,
-  height: number,
-  maxPixels: number,
-): { width: number; height: number } {
-  const scale = Math.min(1, Math.sqrt(maxPixels / (width * height)))
-  if (scale === 1) return { width, height }
-  if (width >= height) {
-    let projectedWidth = Math.max(1, Math.floor(width * scale))
-    let projectedHeight = Math.max(1, Math.round((projectedWidth * height) / width))
-    while (projectedWidth * projectedHeight > maxPixels && projectedWidth > 1) {
-      projectedWidth -= 1
-      projectedHeight = Math.max(1, Math.round((projectedWidth * height) / width))
-    }
-    return { width: projectedWidth, height: projectedHeight }
+// 0.3 将密钥校验从 llm 移到 credentials。两代宿主都只接受去掉首尾空白后的可见 ASCII。
+function checkedApiKey(raw: string, ref: CredentialRef): string {
+  const value = raw.trim()
+  if (!/^[\x21-\x7E]+$/.test(value)) {
+    const reason = value.length === 0 ? '为空' : '含有空格或非法字符'
+    throw new LlmError(`cmdgo: 凭据 ${ref} 的 API key ${reason}，请检查凭据或重新登录`, 'INVALID_CREDENTIAL')
   }
-  let projectedHeight = Math.max(1, Math.floor(height * scale))
-  let projectedWidth = Math.max(1, Math.round((projectedHeight * width) / height))
-  while (projectedWidth * projectedHeight > maxPixels && projectedHeight > 1) {
-    projectedHeight -= 1
-    projectedWidth = Math.max(1, Math.round((projectedHeight * width) / height))
-  }
-  return { width: projectedWidth, height: projectedHeight }
+  return value
 }
 
-/**
- * dsh-client-connection 提供的 Host 连接服务。只用它自带的
- * `requestRejection`：那是 harness 保护自身 `/api/*` 的同一套闸门
- * （Host/Origin 围墙 + 浏览器会话鉴权），返回 403 / 401 / undefined。
- */
 interface ConnectionGate {
-  requestRejection(request: { headers: Record<string, string | string[] | undefined> }): number | undefined
+  requestRejection?(request: { headers: IncomingHttpHeaders }): number | undefined
 }
 
-/** 本机回环主机名（含 IPv6 的带括号写法）。 */function isLoopbackHostname(hostname: string): boolean {
+interface RoutePeer {
+  principal: { kind: string }
+  signal?: AbortSignal
+}
+
+interface CmdgoRoute {
+  kind: 'prefix'
+  path: string
+  auth: 'required'
+  handler(req: IncomingMessage, res: ServerResponse, peer?: RoutePeer): Promise<void>
+}
+
+// 0.3 的 webServer 在派发受保护的路由前校验 Host、Origin 和会话。
+// 该前缀包含账号管理操作，与宿主 /api 的精确 Fetch 路由一样仅允许 owner。
+function routeRejection(connection: ConnectionGate | undefined, headers: IncomingHttpHeaders, peer?: RoutePeer): number | undefined {
+  if (peer?.signal?.aborted) return 401
+  if (peer !== undefined && peer.principal?.kind !== 'owner') return 403
+  if (connection === undefined) return browserTrustRejection(headers)
+  if (typeof connection.requestRejection === 'function') return connection.requestRejection({ headers })
+  return peer === undefined ? 401 : undefined
+}
+
+// 不将空、截断或损坏的请求当成 {} 执行，尤其是清空账号等无参数操作。
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown> | 400 | 413> {
+  const chunks: Buffer[] = []
+  const limit = 64 * 1024
+  let size = 0
+  try {
+    for await (const chunk of req) {
+      size += chunk.length
+      if (size <= limit) chunks.push(chunk)
+    }
+    if (size > limit) return 413
+    const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : 400
+  } catch {
+    return 400
+  }
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  res.statusCode = status
+  res.setHeader('Content-Type', 'application/json; charset=utf-8')
+  res.end(JSON.stringify(body))
+}
+
+/** 本机回环主机名（含 IPv6 的带括号写法）。 */
+function isLoopbackHostname(hostname: string): boolean {
   return hostname === 'localhost'
     || hostname === '::1'
     || hostname === '[::1]'
@@ -476,7 +454,7 @@ export function apply(ctx: Context, config: Config): void {
       const account = pool.pick()
       if (account !== undefined) {
         const key = await pool.keyOf(credentials, account)
-        if (key !== undefined) return assertUsableApiKey(key, 'cmdgo', account.ref)
+        if (key !== undefined) return checkedApiKey(key, account.ref)
       }
       throw new LlmError(
         `cmdgo: 账号池 ${pool.size} 个账号当前均不可用（全部冷却或凭据缺失）；请到 设置 → CommandCode Go 查看账号状态`,
@@ -485,12 +463,10 @@ export function apply(ctx: Context, config: Config): void {
     }
     if (credentials !== undefined) {
       const hit = await credentials.resolve(ref)
-      if (hit !== undefined) return assertUsableApiKey(hit.value, 'cmdgo', ref)
+      if (hit !== undefined) return checkedApiKey(hit.value, ref)
     } else {
       const ambient = launchEnvironmentOf(ctx).get(ref)
-      if (ambient !== undefined && ambient.value.length > 0) {
-        return assertUsableApiKey(ambient.value, 'cmdgo', ref)
-      }
+      if (ambient !== undefined) return checkedApiKey(ambient.value, ref)
     }
     throw new LlmError(
       `cmdgo: 供应商路由 "${PROVIDER}" 没有 API key；请到 设置 → CommandCode Go 完成登录，`
@@ -657,78 +633,40 @@ export function apply(ctx: Context, config: Config): void {
   // 用 inject 回调：服务何时就绪何时注册，随 fiber 卸载自动撤销。
   const installRoutes = (sctx: Context): void => {
     const webServer = sctx.get('webServer') as {
-      register: (route: { kind: string; path: string; handler: (req: unknown, res: unknown) => void | Promise<void> }) => () => void
+      register(route: CmdgoRoute): () => void
     } | undefined
     if (webServer === undefined) return
-    const readJson = async (req: { on: (event: string, cb: (chunk?: Buffer) => void) => void }): Promise<Record<string, unknown>> => {
-      const chunks: Buffer[] = []
-      let size = 0
-      await new Promise<void>((resolve) => {
-        req.on('data', (chunk?: Buffer) => {
-          size += chunk?.length ?? 0
-          if (size <= 64 * 1024 && chunk !== undefined) chunks.push(chunk)
-        })
-        req.on('end', () => resolve())
-        req.on('error', () => resolve())
-      })
-      if (chunks.length === 0) return {}
-      try {
-        const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-          ? parsed as Record<string, unknown>
-          : {}
-      } catch {
-        return {}
-      }
-    }
 
-    const sendJson = (rawRes: unknown, statusCode: number, body: unknown): void => {
-      const res = rawRes as { statusCode?: number; setHeader: (k: string, v: string) => void; end: (data?: string) => void }
-      res.statusCode = statusCode
-      res.setHeader('Content-Type', 'application/json; charset=utf-8')
-      res.end(JSON.stringify(body))
-    }
-
-    const route = {
+    const route: CmdgoRoute = {
       kind: 'prefix',
       path: '/api/cmdgo',
-      handler: async (rawReq: unknown, rawRes: unknown): Promise<void> => {
-        const req = rawReq as {
-          method?: string
-          url?: string
-          headers?: Record<string, string | string[] | undefined>
-          on: (event: string, cb: (chunk?: Buffer) => void) => void
-        }
+      auth: 'required',
+      handler: async (req, rawRes, peer) => {
         const pathname = (req.url ?? '/').split('?')[0].replace(/\/+$/, '')
         const action = pathname.slice('/api/cmdgo'.length) || '/'
         // 会话头部传来的 sessionId：只用于把缓存台账定位到「本会话」。
         const query = (req.url ?? '').split('?')[1] ?? ''
         const forSessionId = new URLSearchParams(query).get('sessionId') ?? undefined
-        // --- 浏览器信任 / 鉴权闸门 ---
-        // 这些路由此前既无鉴权也不校验 Origin/Content-Type：恶意页面能用
-        // CORS 安全列表类型（text/plain，不触发预检）跨站 POST，静默触发
-        // /usage/refresh（消耗额度）或 /account/remove（删除账号）。
-        // 优先复用 connection 服务自带的闸门（与 harness 保护 /api/* 同一套），
-        // 它在 0.0.0.0 部署与 LAN 访问下也正确；缺席时退化为本机最小围墙。
-        const headers = req.headers ?? {}
-        const connection = ctx.get('connection') as ConnectionGate | undefined
-        const rejection = connection !== undefined
-          ? connection.requestRejection({ headers })
-          : browserTrustRejection(headers)
+        const connection = sctx.get('connection') as ConnectionGate | undefined
+        const rejection = routeRejection(connection, req.headers, peer)
         if (rejection !== undefined) {
           ctx.logger.warn('[cmdgo] 已拒绝 %s %s（HTTP %d）', req.method ?? 'GET', pathname, rejection)
           sendJson(rawRes, rejection, {
             ok: false,
             error: rejection === 401
               ? '需要浏览器会话凭据：请从 dsh web 打印的地址打开页面'
-              : '已拒绝跨站或非本机请求',
+              : '请求来源不受信任或当前会话没有访问权限',
           })
           return
         }
-        // 跨站「简单请求」兜底：只接受 JSON 正文（其它类型会被浏览器
-        // 当安全列表请求直接发出，从而绕过预检）。
-        if (req.method === 'POST' && !/application\/json/i.test(String(headers['content-type'] ?? ''))) {
+        const mediaType = req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase()
+        if (req.method === 'POST' && mediaType !== 'application/json') {
           sendJson(rawRes, 415, { ok: false, error: 'Content-Type 必须是 application/json' })
+          return
+        }
+        const body = req.method === 'POST' ? await readJson(req) : {}
+        if (typeof body === 'number') {
+          sendJson(rawRes, body, { ok: false, error: body === 413 ? '请求体超过 64 KiB' : '请求体必须是 JSON 对象' })
           return
         }
         try {
@@ -737,19 +675,16 @@ export function apply(ctx: Context, config: Config): void {
             return
           }
           if (req.method === 'POST' && action === '/login') {
-            await readJson(req)
             const started = await beginLogin()
             sendJson(rawRes, 200, { ok: true, ...started })
             return
           }
           if (req.method === 'POST' && action === '/cancel') {
-            await readJson(req)
             await login.stop('用户取消')
             sendJson(rawRes, 200, { ok: true })
             return
           }
           if (req.method === 'POST' && action === '/account/toggle') {
-            const body = await readJson(req)
             const id = typeof body.id === 'string' ? body.id : ''
             const enabled = body.enabled === true
             const changed = id.length > 0 && pool.toggle(id, enabled)
@@ -759,7 +694,6 @@ export function apply(ctx: Context, config: Config): void {
             return
           }
           if (req.method === 'POST' && action === '/account/remove') {
-            const body = await readJson(req)
             const id = typeof body.id === 'string' ? body.id : ''
             if (id.length === 0) {
               sendJson(rawRes, 400, { ok: false, error: 'missing id' })
@@ -772,7 +706,6 @@ export function apply(ctx: Context, config: Config): void {
             return
           }
           if (req.method === 'POST' && action === '/usage/refresh') {
-            const body = await readJson(req)
             const id = typeof body.id === 'string' ? body.id : ''
             const pooled = await pool.list()
             const targets = id.length > 0 ? pooled.filter((a) => a.id === id) : pooled
@@ -783,7 +716,6 @@ export function apply(ctx: Context, config: Config): void {
             return
           }
           if (req.method === 'POST' && action === '/logout') {
-            await readJson(req)
             const credentials = ctx.get('credentials')
             const removed = await pool.clear(credentials)
             // 兼容旧语义：池为空时仍清掉主 ref（未入池的手动 key）。
@@ -794,7 +726,6 @@ export function apply(ctx: Context, config: Config): void {
           // --- 模型开关 ---
           // 关闭/打开单个模型。语义为黑名单：只有被显式关闭的才进 hidden。
           if (req.method === 'POST' && action === '/model/toggle') {
-            const body = await readJson(req)
             const id = typeof body.id === 'string' ? body.id : ''
             if (id.length === 0) {
               sendJson(rawRes, 400, { ok: false, error: 'missing id' })
@@ -809,7 +740,6 @@ export function apply(ctx: Context, config: Config): void {
           }
           // 批量关闭当前目录里的全部模型（「全部关闭」）。
           if (req.method === 'POST' && action === '/model/hide-all') {
-            await readJson(req)
             await prefs.hideMany(scanned.map((model) => model.id))
             registration.replace([PROVIDER])
             sendJson(rawRes, 200, { ok: true, ...prefs.snapshot() })
@@ -817,7 +747,6 @@ export function apply(ctx: Context, config: Config): void {
           }
           // 清空黑名单（「全部打开」）。刻意不看当前目录，直接清空所有键。
           if (req.method === 'POST' && action === '/model/show-all') {
-            await readJson(req)
             await prefs.clearHidden()
             registration.replace([PROVIDER])
             sendJson(rawRes, 200, { ok: true, ...prefs.snapshot() })
@@ -825,7 +754,6 @@ export function apply(ctx: Context, config: Config): void {
           }
           // --- 会话头部 HUD 开关 ---
           if (req.method === 'POST' && action === '/hud/toggle') {
-            const body = await readJson(req)
             await prefs.setHudEnabled(body.enabled !== false)
             sendJson(rawRes, 200, { ok: true, ...prefs.snapshot() })
             return
@@ -834,7 +762,6 @@ export function apply(ctx: Context, config: Config): void {
           // 只存偏好，不碰宿主的主题：本插件自己的面板可以独立于 harness 的
           // 外观设置（见 prefs.ts 的 CmdgoThemePreference 注释）。
           if (req.method === 'POST' && action === '/theme/set') {
-            const body = await readJson(req)
             // 边界校验：body 来自 HTTP，可能是任意值。认不出来就 400，
             // 而不是静默写一个脏值进存档（那样下次启动会退回默认，用户会
             // 觉得"点了没反应"）。
@@ -866,75 +793,10 @@ export function apply(ctx: Context, config: Config): void {
     if (credentials === undefined) return undefined
     return pool.findByKey(credentials, apiKey)
   }
-  // --- 图像输入：把 harness 的附件引用解析成网关要的 data URL ---
-  // 附件服务是可选的：没有它时适配器会把图片降级成占位文字，绝不静默丢图。
-  const requestImageEncoding = { maxPixels: DEFAULT_REQUEST_IMAGE_PIXELS, maxBytes: DEFAULT_REQUEST_IMAGE_BYTES }
-  // 图片读取失败每个 attachmentId 只告警一次：同一张图会在重试/续写里反复出现，
-  // 刷屏没有意义；但一条都不发，用户就只能靠模型念占位文字来发现视觉挂了（#12）。
-  const imageWarned = new Set<string>()
-
-  /**
-   * 按宿主版本选 `readImageRequest` 的第二参数（issue #12）：
-   *
-   * - 0.2.x 要 `ImageRequestTarget`（`{ width, height, maxBytes }`）：用宿主同一套
-   *   `requestImageDimensions()` 几何从 ref 投影出目标尺寸，`validateTarget()` 才放行；
-   * - 0.1.x 要 `ImageRequestPolicy`（`{ maxPixels, maxBytes }`）：宿主自己投影。
-   *
-   * 运行时无法可靠探测宿主版本（0.2.x 的类型在旧 peer 里不存在），所以先发新
-   * 形状、`validateTarget` 拒了再回退旧形状——两侧各只走一次，结果按 ref 缓存，
-   * 不会在每次请求里反复试错。
-   */
-  const shapeCache = new Map<string, ImageRequestShape>()
-  const readRequestImage = async (
-    attachments: ImageAttachmentService,
-    ref: ImageAttachmentRefLike,
-  ): Promise<{ data: Uint8Array; mediaType: string }> => {
-    const cached = shapeCache.get(ref.attachmentId)
-    if (cached !== undefined) return attachments.readImageRequest(ref, cached, undefined)
-    const target: ImageRequestShape = {
-      ...requestImageDimensions(ref.width, ref.height, requestImageEncoding.maxPixels),
-      maxBytes: requestImageEncoding.maxBytes,
-    }
-    try {
-      const projected = await attachments.readImageRequest(ref, target, undefined)
-      shapeCache.set(ref.attachmentId, target)
-      return projected
-    } catch (error) {
-      // 回退旧形状前先看新形状是不是真的被拒了：其它错误（附件缺失、解码失败）
-      // 在旧宿主上同样会失败，不该再试一次。判据用 0.2.x validateTarget 的
-      // 实际报错文本（"Image request width must be a positive integer."）。
-      const message = error instanceof Error ? error.message : String(error)
-      if (!/Image request (width|height|maxBytes)/.test(message)) throw error
-      const legacy: ImageRequestShape = { ...requestImageEncoding }
-      const projected = await attachments.readImageRequest(ref, legacy, undefined)
-      shapeCache.set(ref.attachmentId, legacy)
-      return projected
-    }
-  }
-
-  /** 读取一份附件的请求版本并编码成 `data:<mediaType>;base64,<bytes>`。 */
-  const resolveImage: ImageResolver = async (block) => {
-    const attachments = ctx.get('attachments') as ImageAttachmentService | undefined
-    if (attachments === undefined) return undefined
-    try {
-      const projected = await readRequestImage(attachments, block.attachment)
-      return `data:${projected.mediaType};base64,${Buffer.from(projected.data).toString('base64')}`
-    } catch (error) {
-      // 占位文字仍由协议层给出（半截成功不能被翻成整轮失败），但原因必须留下：
-      // 这次 issue 就是靠模型念出占位文字才定位到根因的。
-      const message = error instanceof Error ? error.message : String(error)
-      const id = String(block.attachment.attachmentId)
-      if (!imageWarned.has(id)) {
-        imageWarned.add(id)
-        ctx.logger.warn(
-          '[cmdgo] 附件 %s 的请求图像读取失败，本轮以占位文字替代：%s',
-          id.slice(0, 23),
-          message,
-        )
-      }
-      throw error
-    }
-  }
+  const resolveImage = createImageResolver(
+    () => ctx.get('attachments') as ImageAttachmentService | undefined,
+    (id, message) => ctx.logger.warn('[cmdgo] 附件 %s 的请求图像读取失败，本轮以占位文字替代：%s', id, message),
+  )
 
   const adapter = new CommandCodeGoAdapter({
     options,

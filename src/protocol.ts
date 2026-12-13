@@ -133,7 +133,7 @@ type CcMessage =
   | { role: 'tool'; content: CcToolResultContent[] }
 
 /** Harness image block, derived so no attachment type needs to be imported. */
-type ImageBlock = Extract<ContentBlock, { type: 'image' }>
+type ImageBlock = Extract<ContentBlock, { type: 'image' }> & { offloaded?: boolean }
 
 /**
  * Resolve one harness image attachment into the gateway's data URL
@@ -141,7 +141,7 @@ type ImageBlock = Extract<ContentBlock, { type: 'image' }>
  * cannot be read; the serializer then substitutes an explicit placeholder
  * rather than dropping the image silently.
  */
-export type ImageResolver = (block: ImageBlock) => Promise<string | undefined>
+export type ImageResolver = (block: ImageBlock, signal?: AbortSignal) => Promise<string | undefined>
 
 interface CcTool {
   type: 'function'
@@ -331,14 +331,21 @@ function omittedImageText(block: ImageBlock): string {
 }
 
 /** Turn harness image blocks into gateway parts (or explicit placeholders). */
-async function imageParts(blocks: ImageBlock[], resolveImage?: ImageResolver): Promise<CcUserPart[]> {
+async function imageParts(blocks: ImageBlock[], resolveImage?: ImageResolver, signal?: AbortSignal): Promise<CcUserPart[]> {
   const parts: CcUserPart[] = []
   for (const block of blocks) {
+    signal?.throwIfAborted()
+    // offloaded 是本次出现的标记。同一附件在另一条消息中仍可能需要正常发送。
+    if (block.offloaded) {
+      parts.push({ type: 'text', text: `[image omitted to fit request image limits: attachment ${block.attachment.attachmentId}]` })
+      continue
+    }
     let dataUrl: string | undefined
     if (resolveImage !== undefined) {
       try {
-        dataUrl = await resolveImage(block)
-      } catch (error) {
+        dataUrl = await resolveImage(block, signal)
+      } catch {
+        signal?.throwIfAborted()
         // 解析失败 → 该图以占位文字发送（半截成功不能翻成整轮失败）。
         // 真实原因由 resolver 侧负责落日志（它才有 ctx.logger；#12 的教训：
         // 这里把 throw 整个吞掉，视觉全灭时用户只能靠模型念占位文字定位）。
@@ -379,6 +386,7 @@ async function serializeUser(
   message: Message,
   resolveImage?: ImageResolver,
   pairing?: ToolPairing,
+  signal?: AbortSignal,
 ): Promise<SerializedUser> {
   const out: SerializedUser = {}
   const kept: Array<Extract<ContentBlock, { type: 'tool-result' }>> = []
@@ -406,7 +414,7 @@ async function serializeUser(
     }
   }
   const text = flattenText(message.content)
-  const images = await imageParts(collectImages(message.content, keptBlocks), resolveImage)
+  const images = await imageParts(collectImages(message.content, keptBlocks), resolveImage, signal)
   if (text.length > 0 || images.length > 0) {
     const parts: CcUserPart[] = [
       ...(text.length > 0 ? [{ type: 'text' as const, text }] : []),
@@ -494,7 +502,7 @@ export async function buildRequest(
       if (serialized !== undefined) messages.push(serialized)
       continue
     }
-    const { tool, follow } = await serializeUser(message, resolveImage, pairing)
+    const { tool, follow } = await serializeUser(message, resolveImage, pairing, options.signal)
     if (tool !== undefined) {
       messages.push(tool)
       if (follow !== undefined) deferred.push(follow)
@@ -651,6 +659,10 @@ export function streamErrorText(event: CcStreamEvent): string | undefined {
  * burns quota on a request that can never succeed.
  */
 export function streamErrorCode(event: CcStreamEvent, message: string): string {
+  // 与 HTTP 403 保持一致。套餐权限不足即使带有 forbidden，也不能触发切号。
+  const error = isRecord(event.error) ? event.error : undefined
+  if ([event.code, error?.code, error?.type].some(code => code === 'MODEL_NOT_IN_PLAN' || code === 'PERMISSION')
+    || /\bMODEL_NOT_IN_PLAN\b/i.test(message)) return 'PERMISSION'
   const text = message.toLowerCase()
   if (/tool result is missing|invalid|malformed|unsupported|required|must be|too (long|large)/.test(text)) {
     return 'INVALID_REQUEST'
@@ -659,7 +671,7 @@ export function streamErrorCode(event: CcStreamEvent, message: string): string {
   if (/unauthor|forbidden|invalid api key|expired/.test(text)) return 'AUTH'
   if (/context|token limit|too many tokens/.test(text)) return 'CONTEXT_WINDOW_EXCEEDED'
   if (/overload|unavailable|internal|server error|timeout|upstream/.test(text)) return 'SERVER'
-  const kind = isRecord(event.error) && typeof event.error.type === 'string' ? event.error.type.toLowerCase() : ''
+  const kind = typeof error?.type === 'string' ? error.type.toLowerCase() : ''
   if (kind.includes('server')) return 'SERVER'
   if (kind.includes('auth')) return 'AUTH'
   return 'SERVER'
