@@ -36,6 +36,24 @@ bun run smoke
 
 修改网关请求时，用假 `fetch` 捕获真正发出的请求体。`smoke-repair.mjs` 中的响应队列可以模拟先报错、后成功的情况，验证重试次数和账号选择。
 
+## 发布 GitHub Release
+
+普通推送到 `main` 不发版。先完成上面的回归检查，再把 `package.json` 的 `version` 改为新版本并推送到 `main`。版本号不带 `v`，例如 `0.9.5` 或 `0.9.5-rc.1`。
+
+1. 打开 [Actions → Release](https://github.com/PerseusNana7mi/dsh-cmdgo-provider/actions/workflows/release.yml)，点击 **Run workflow**，选择 `main`。
+2. **预览**时保持复选框未选中。运行摘要展示中文更新日志，`release` 构件包含插件安装包、`SHA256SUMS` 和 `release-notes.md`，保留 14 天。预览不会创建标签。
+3. **发布**时勾选发布选项再运行。工作流会为验证过的提交创建 `v<version>` 标签，发布到 [Releases](https://github.com/PerseusNana7mi/dsh-cmdgo-provider/releases)，并上传 `.tgz` 和校验文件。带 `-rc.1` 等预发布标识的版本会标为 Pre-release，不设为 Latest。流程不会发布到 npm。
+
+也可以直接推送一个与 `package.json` 一致的版本标签触发发布，两种方式选其一。请只推送本次的标签，避免把本地保留的上游旧标签推回 Fork。已有标签指向其他提交时，工作流会停止。
+
+工作流分别在 DSH `0.2.0-rc.2` 和 `0.3.0-rc.1` 下构建、检查类型、执行完整回归，核对已提交的 `lib/`。两组均通过才发布。依赖版本组合见 [ci-install.sh](../scripts/ci-install.sh)。
+
+### 更新日志从哪里来
+
+[release-notes.mjs](../scripts/release-notes.mjs) 从已发布、已合并且版本低于本次的标签中选择最高版本作为起点。正式版只与之前的正式版比较，预发布版也会考虑之前的预发布版。首版从社区接手前的上游提交 `9cc55bf` 开始。
+
+工作流按主线提交生成条目，合并的 PR 只列一次。建议用 `feat:`、`fix:`、`perf:`、`docs:` 加简短说明作为提交标题或 PR 标题。其余提交归入「其他变更」。
+
 ## 宿主装配
 
 `cordis.patch.yml` 插入条目 `cmdgo-provider`。`src/index.ts` 注册供应商 `commandcode`，客户端通过 `package.json` 里的 `dsh.client` 装配。
