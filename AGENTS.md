@@ -38,7 +38,8 @@ DSH_CHECKOUT=/path/to/host/node_modules/.. bun run build
 | `src/protocol.ts` | 网关请求信封与 NDJSON 事件流解析（**最大也最容易出事的一块**） |
 | `src/adapter.ts` | `LlmAdapter`：流式传输、账号故障转移、历史自愈、空回合守卫 |
 | `src/index.ts` | 插件装配：settings 两代契约、供应商注册、HTTP 路由、额度 HUD 数据 |
-| `src/models.ts` | 公开目录扫描 + Go 档位两层判定 |
+| `src/models.ts` | 公开目录扫描 + Go 档位两层判定 + 官方目录的费率解析 |
+| `src/prefs.ts` | 用户偏好（模型可见性黑名单 + HUD 开关 + 配色方案），落 `~/.dsh/cmdgo-prefs.json`；落盘走 `this.writing` 串行链 |
 | `src/pool.ts` | 多账号池（round-robin / 冷却 / 收编） |
 | `src/usage.ts` / `meter.ts` / `request-stats.ts` | 额度、调用计量、缓存台账（纯只读聚合） |
 | `src/oauth.ts` | `cmd login` 的 OAuth 提取（本机回调服务器） |
@@ -73,6 +74,30 @@ DSH_CHECKOUT=/path/to/host/node_modules/.. bun run build
    Content-Type。这套路由此前无鉴权，恶意页面能跨站触发扣额度的操作。
 9. **effect 挂在注入回调的作用域 ctx 上**（0.1.2 教训）：挂外层 ctx 时 entry 移除
    不触发 disposer，路由会变成清不掉的孤儿。
+10. **CSS 选择器必须按真实 DOM 结构写，并用渲染树验证**：`lib/client.js` 里
+    `<select>` 的样式曾经挂在 `.cmdgo-search select` 下，而 select 实际是
+    `.cmdgo-search` 的**兄弟**（同在 `.cmdgo-filter` 里）—— 整段 `appearance:none`
+    + 自绘箭头静默失效，下拉框一直是原生外观，谁都没发现。只 grep CSS 文本的
+    断言测不出这种事，`smoke-client.mjs` 现在会真实渲染一次设置页再校验结构。
+11. **改配色只许动深色块，浅色取值视为冻结**：`--cmdgo-*` 的浅色值必须与改造前
+    逐条相等（`smoke-client.mjs` 用 WCAG 相对亮度逐对校验）。深色是新增的一套，
+    每段文字对各自底色都必须过 AA。
+12. **组件里所有 Hook 必须在第一个条件 `return` 之前**：`QuotaHudPill` 曾把
+    `if (hud.provider !== PROVIDER) return null` 插在两个 Hook 中间，首帧 provider
+    未知只走 2 个 Hook、effect 写入后走 3 个，React 抛
+    `Rendered more hooks than during the previous render`，**连带整块输入区渲染中断**
+    （表现为模型选择器点不动），装上插件第一次加载就触发。`smoke-client.mjs` 用静态
+    断言兜底：`QuotaHudPill` 第一个 `return` 之后不允许再出现任何 `React.useXxx`。
+    桩里的 `useEffect` 是立即执行、不计数 Hook，测不出"数量变化"——这类问题只有
+    真实渲染器（react-test-renderer）或静态断言能拦。
+13. **偏好落盘必须串行**：`prefs.persist()` 是「写临时文件 + rename」两步，并发保存
+    各自 rename、后完成者赢，会把用户先做的操作覆盖回去（30 次双写里稳定复现 5–10 次）。
+    现在整段 read-modify-write 挂在 `this.writing` 链尾，且单个任务失败不污染后续。
+    payload 在**轮到写时**才生成，不在入队时固化。
+14. **批量操作期间要封住单行**：批量走「逐个 POST」的循环，`modelBusy === '*'` 不等于
+    任何 id，若不加 `disabled` 就会叠进新的单行请求，落盘顺序和点击顺序不一致；
+    同时 `toggleModel` 用 `inflightModels` 做同步去重（`modelBusy` 是 state，
+    快速双击时第二次点击在它生效前就进来了）。
 
 ## 版本兼容（最容易踩的坑）
 
