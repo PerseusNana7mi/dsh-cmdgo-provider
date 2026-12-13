@@ -20,6 +20,20 @@
 
 成功响应包含 `ok: true`。失败响应通常包含 `ok: false` 和 `error`。例如，启停接口在账号不存在或状态未变化时都返回 `404`。刷新额度时若没有匹配的账号，0.9.4 会尝试刷新主凭据。`refreshed` 只表示尝试刷新了多少个目标，实际结果见后续快照。
 
+### 模型和外观偏好
+
+以下接口都使用 POST。成功响应将 `hiddenModels`、`hudEnabled` 和 `theme` 与 `ok` 一起放在顶层。读取状态时，这三个字段位于 `prefs` 内。
+
+| 路径 | JSON 请求体示例 | 效果 |
+| --- | --- | --- |
+| `/api/cmdgo/model/toggle` | `{"id":"z-ai/glm-5.3-flash","hidden":true}` | 隐藏一个模型，改为 `false` 恢复。缺少 ID 返回 `400` |
+| `/api/cmdgo/model/hide-all` | `{}` | 隐藏当前已同步的全部模型 |
+| `/api/cmdgo/model/show-all` | `{}` | 清空所有隐藏记录 |
+| `/api/cmdgo/hud/toggle` | `{"enabled":false}` | 隐藏会话头部的额度胶囊，改为 `true` 恢复 |
+| `/api/cmdgo/theme/set` | `{"theme":"dark"}` | 设置 `light`、`dark` 或 `system`，其他值返回 `400` |
+
+搜索和厂家筛选发生在客户端。只修改筛选结果时，前端逐个调用 `/model/toggle`，避免全量接口改变筛选范围之外的模型。
+
 ## 状态快照
 
 `GET /api/cmdgo/status` 也可通过 `GET /api/cmdgo` 访问。它返回已缓存的额度，过期时安排后台刷新。首次查询可能还没有 `usage`。
@@ -27,6 +41,8 @@
 | 字段 | 含义 |
 | --- | --- |
 | `provider`、`modelCount`、`catalogError` | 供应商 ID、已同步模型数量、最近一次目录同步错误 |
+| `models`、`pricing` | 完整模型 ID 列表（含隐藏项）以及按 ID 索引的每百万 token 费率 |
+| `prefs` | 隐藏的模型 ID 数组、额度胶囊开关和设置页主题 |
 | `credentialRef`、`credentialConfigured`、`credentialSource` | 主凭据的引用、配置状态和来源。池内每个账号另有自己的凭据 |
 | `login` | 登录状态。等待中包含登录与回调地址 |
 | `accounts[]` | 账号 ID、标签、凭据引用、启停和冷却状态、失败信息与额度快照 |

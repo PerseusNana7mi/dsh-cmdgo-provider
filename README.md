@@ -24,8 +24,10 @@ dsh plugin add github:PerseusNana7mi/dsh-cmdgo-provider
 | 我想做什么 | 从这里开始 |
 | --- | --- |
 | 添加第二个账号、暂停轮询、设置凭据 | [账号与配置](docs/accounts.md) |
-| 找到 Go 可用模型、调整思考强度、发送图片 | [模型与图片](docs/models.md) |
-| 看懂右上角的 CC、估算还能调用几次、查看缓存 | [额度与缓存](docs/usage.md) |
+| 搜索模型、按厂家筛选、批量隐藏模型、查看费率 | [精简模型列表](docs/models.md#精简模型列表) |
+| 了解 Go 套餐范围、调整思考强度、发送图片 | [模型与图片](docs/models.md) |
+| 切换设置页配色、隐藏或恢复右上角的 CC | [外观设置](docs/accounts.md#外观设置) |
+| 估算还能调用几次、查看缓存命中率 | [额度与缓存](docs/usage.md) |
 
 ## 排错
 
@@ -37,5 +39,7 @@ dsh plugin add github:PerseusNana7mi/dsh-cmdgo-provider
 - [开发指南](docs/development.md) 介绍构建与测试、工具调用配对、流式错误处理和宿主兼容。
 
 本仓库是 [Ajwyunsx/dsh-cmdgo-provider](https://github.com/Ajwyunsx/dsh-cmdgo-provider) 的社区维护分支，基于上游 0.9.4 继续开发。感谢原作者和所有贡献者。
+
+社区版已合并 [Ashena1017 的上游 PR #13](https://github.com/Ajwyunsx/dsh-cmdgo-provider/pull/13)，包括模型目录筛选与开关、费率显示、设置页配色、额度胶囊开关，以及并行工具结果与图片的排序修复。
 
 本项目采用 [MIT 许可证](LICENSE)。这是面向个人使用的非官方插件，请遵守 Command Code 的服务条款。
