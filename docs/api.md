@@ -18,6 +18,8 @@
 | POST | `/api/cmdgo/usage/refresh` | `{"id":"acct"}` 刷新单个账号，`{}` 刷新全部，返回目标数量 `refreshed` |
 | POST | `/api/cmdgo/logout` | **清空整个账号池**，返回移除数量 `removed`。池为空时尝试清除主凭据 |
 
+单个移除返回 `keyRemoved`。若保留共享或只读凭据，成功响应会包含 `warning`。清空部分失败时返回 HTTP 500，`removed` 表示成功移除的数量，`failures` 列出失败的账号 ID 和原因。请重新读取状态再重试。
+
 成功响应包含 `ok: true`。失败响应通常包含 `ok: false` 和 `error`。例如，启停接口在账号不存在或状态未变化时都返回 `404`。刷新额度时若没有匹配的账号，0.9.4 会尝试刷新主凭据。`refreshed` 只表示尝试刷新了多少个目标，实际结果见后续快照。
 
 ### 模型和外观偏好
@@ -45,7 +47,7 @@
 | `prefs` | 隐藏的模型 ID 数组、额度胶囊开关和设置页主题 |
 | `credentialRef`、`credentialConfigured`、`credentialSource` | 主凭据的引用、配置状态和来源。池内每个账号另有自己的凭据 |
 | `login` | 登录状态。等待中包含登录与回调地址 |
-| `accounts[]` | 账号 ID、标签、凭据引用、启停和冷却状态、失败信息与额度快照 |
+| `accounts[]` | 账号 ID、标签、凭据引用、启停和冷却状态、失败信息与额度快照。`needsReauth` 表示历史凭据冲突，`removing` 表示待清理，两类记录均不参与调度 |
 | `activeAccounts` | 已启用且冷却结束的池内账号数。是否配有密钥另看 `accounts[].configured` |
 | `meter` | 计量样本、归因调用数、单次消耗和是否达到估算门槛 |
 | `cache` | `last`、`total`、`sessions`，传入会话 ID 且命中时还会有 `current` |
@@ -67,7 +69,7 @@
 
 `src/oauth.ts` 临时监听 `127.0.0.1` 上 5959 至 5968 中首个可用端口。登录地址指向 `https://commandcode.ai/studio/auth/cli`，携带回调地址和随机 `state`。
 
-授权页面向 `http://localhost:<端口>/callback` 提交 JSON。必需字段为 `apiKey` 和 `state`，可选字段为 `userId`、`userName` 和 `keyName`。校验通过后宿主把密钥交给 DSH 凭据服务保存。完成、取消或超时后关闭监听。浏览器回调成功后，仍需检查账号是否入池。
+授权页面向 `http://localhost:<端口>/callback` 提交 JSON。必需字段为 `apiKey` 和 `state`，可选字段为 `userId`、`userName` 和 `keyName`。同一轮登录只接受一次有效回调。凭据和账号清单保存后才返回成功，保存失败返回 500，保存超时返回 504。完成、取消或超时后关闭监听。
 
 ## 上游请求
 

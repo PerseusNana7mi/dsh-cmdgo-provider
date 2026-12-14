@@ -23,7 +23,7 @@ bun run smoke
 
 ### 按改动选择回归测试
 
-`bun run smoke` 串行执行 11 个脚本。开发时可以先运行相关脚本，例如 `node scripts/smoke-repair.mjs`。修改行为时同步补断言，发布前再完整运行上面的三条命令。
+`bun run smoke` 串行执行 14 个脚本。开发时可以先运行相关脚本，例如 `node scripts/smoke-repair.mjs`。修改行为时同步补断言，发布前再完整运行上面的三条命令。
 
 | 修改位置 | 重点验证 | `scripts/` 下的脚本 |
 | --- | --- | --- |
@@ -31,6 +31,8 @@ bun run smoke
 | `src/models.ts` | Go 套餐筛选与覆盖 | `smoke-go-plan.mjs` |
 | `src/index.ts` | 设置、真实投影、HTTP 鉴权、凭据校验和卸载 | `smoke-settings.mjs`、`smoke-settings-projection.mjs`、`smoke-routes.mjs` |
 | `src/images.ts`、`src/protocol.ts` | 图片预算、取消、已卸载图片和实际请求体 | `smoke-image-target.mjs` |
+| `src/pool.ts`、`src/oauth.ts` | 凭据冲突、写入与回滚、回调和卸载 | `smoke-pool.mjs`、`smoke-oauth.mjs` |
+| `src/adapter.ts`、`src/index.ts`、`src/pool.ts` | 真实插件装配、账号顺序、冷却和重试上限 | `smoke-failover.mjs` |
 | `src/meter.ts`、`src/request-stats.ts` | 额度变化与缓存聚合 | `smoke-meter.mjs`、`smoke-request-stats.mjs` |
 | `lib/client.js` | 设置页和 HUD 渲染 | `smoke-client.mjs` |
 
@@ -63,6 +65,12 @@ bun run smoke
 DSH 0.1.5 和 0.1.6 使用 `installSection`。从 0.1.7 开始，插件使用 `configure({ auto: false })` 和带 `volatile` 标记的字段。`settingsNs` 跟随 loader 条目 ID，配置原地更新时通过 `loader/volatile-update` 刷新注册信息。
 
 插件先注册适配器，再异步扫描模型。模型 ID、名称或思考档位变化时，`registration.replace([PROVIDER])` 会触发 `llm/adapters-updated`，使客户端丢弃旧目录。仅更新图片能力时无需重载列表。
+
+### 账号池和登录
+
+账号 ID 和凭据引用在创建时随机分配，既有账号沿用清单中保存的 ID 和引用。历史共用凭据的记录即使只剩一行，也保留冲突标记。重新登录会跳过冲突记录，避免把新授权绑定到错误的账号。
+
+同一进程按清单路径排队。跨进程写入时独占 `cmdgo-accounts.json.lock`，重新读取清单后才修改，再通过独立临时文件和重命名提交。清单只在文件不存在时按空池处理。新增账号写清单失败会尝试撤销刚写入的密钥。移除时先持久化待清理标记，再删除对应密钥，最后清理记录。中断时可在设置页重试。
 
 ### 用户偏好
 
@@ -98,8 +106,8 @@ Web 路由的 effect 绑定在 `webServer` 注入回调的上下文中，确保�
 
 ## 工具调用与结果配对
 
-1. **归一化历史**。将 DSH 0.2.x 独立的 `role: 'tool'` 消息转换为内部 `user` 消息中的 `tool-result` 块。保留 `toolCallId`、错误状态和图片，兼容旧版嵌套结果。
-2. **发送前配对**。每个 `tool-call` 必须恰好对应一个同 ID 的结果，反过来也一样。剔除缺少另一侧的记录，重复 ID 每侧只发一次。被剔除的结果中若含图片，也一并剔除。
+1. **归一化历史**。将 DSH 0.2 及以后的独立 `role: 'tool'` 消息转换为内部 `user` 消息中的 `tool-result` 块。保留 `toolCallId`、错误状态和图片，兼容旧版嵌套结果。
+2. **发送前配对**。每个 `tool-call` 必须恰好对应一个同 ID 的结果，反过来也一样。只在调用所属轮次配对。同轮重复项保留第一对，跨轮同名调用和结果一起重命名。被剔除的结果中若含图片，也一并剔除。
 3. **连续发送工具结果**。并行工具都返回图片时，消息顺序应为 `assistant → tool → tool → user → user`。先发完连续的工具结果，再补发图片或附带文字，避免打断配对。
 4. **接收时去重**。网关缺少调用 ID 时按块下标生成 `call-<index>`。同 ID、同载荷的重复投递直接忽略。同 ID、不同载荷的调用追加 `-2`、`-3` 等后缀，避免丢掉真实操作。
 
@@ -109,8 +117,8 @@ Web 路由的 effect 绑定在 `webServer` 注入回调的上下文中，确保�
 
 | 触发条件 | 行为 | 上限 |
 | --- | --- | --- |
-| 网关报告工具结果缺失，点名的 ID 在本轮请求历史中且未处理过 | 从待重发的历史中移除该调用及其结果，沿用同一密钥，记录 `[cmdgo] 请求形状自愈` | 最多 4 次修复，不占用切换账号的次数 |
-| `AUTH`、`RATE_LIMIT`、`SERVER`、`TRANSPORT` | 允许[重新选择账号](accounts.md#请求如何分配)，对失败账号记录冷却 | 含首次在内最多 4 次尝试，账号池较小时按池大小限制 |
+| 网关报告工具结果缺失，点名的 ID 在本次实际发送的请求体中且未处理过 | 从待重发的历史中移除该调用及其结果，沿用同一密钥，记录 `[cmdgo] 请求形状自愈` | 最多 4 次修复，不占用切换账号的次数 |
+| `AUTH`、`RATE_LIMIT`、`SERVER`、`TRANSPORT` | 允许[重新选择账号](accounts.md#请求如何分配)，对失败账号记录冷却 | 含首次在内最多 4 个不同密钥，最后一次失败也记录冷却 |
 | `INVALID_REQUEST`、`PERMISSION`、`CONTEXT_WINDOW_EXCEEDED` | 不切换账号。先修正请求、确认套餐或缩短上下文 | 无账号重试 |
 
 ### 流式终止

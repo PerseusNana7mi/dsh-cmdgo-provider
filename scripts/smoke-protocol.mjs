@@ -24,7 +24,7 @@
  * 用法：node scripts/smoke-protocol.mjs
  */
 
-import { buildRequest, eventToChunks, usageSummary } from '../lib/protocol.js'
+import { buildRequest, eventToChunks, httpErrorCode, streamErrorCode, usageSummary } from '../lib/protocol.js'
 import { cliSessionIdFor } from '../lib/adapter.js'
 
 const failures = []
@@ -88,7 +88,7 @@ const imageBody = await request([nativeHistory[0], nativeImage], resolveNativeIm
 check('独立结果里的图片仍发送', imageResolutions === 1 && JSON.stringify(imageBody.params.messages).includes('data:image/png;base64,AAAA'))
 imageResolutions = 0
 const orphanNative = await request([nativeImage], resolveNativeImage)
-check('孤儿独立结果及其图片不泄漏', pairingOf(orphanNative).results.length === 0 && imageResolutions === 0)
+check('孤儿独立结果及其图片不泄漏且不留空 user', pairingOf(orphanNative).results.length === 0 && imageResolutions === 0 && orphanNative.params.messages.length === 0, JSON.stringify(orphanNative.params.messages))
 
 const multiNative = await request([
   { role: 'assistant', content: [call('first')] }, standalone('first', 'first result'),
@@ -123,6 +123,146 @@ check('结果里的图片仍然发出（排序修正没有吞图）',
 check('配对仍是 p1,p2', rounds(pairingOf(interleaved).results) === 'p1,p2')
 check('图片消息排在整段 tool 结果之后',
   roles.indexOf('user', callIdx) > callIdx + 2, 'roles=' + JSON.stringify(roles))
+
+/* ---------- [A2] B5：过滤后变空不补空 user、跨轮同 id 重命名、陈旧结果不篡位 ---------- */
+console.log('[A2] B5 工具顺序、跨轮重命名与陈旧结果隔离')
+
+const resolvedOrder = []
+const trackImage = async (block) => {
+  resolvedOrder.push(block.attachment.attachmentId)
+  return `data:image/png;base64,${block.attachment.attachmentId}`
+}
+
+// 1. A 与 B 之间夹重复结果与带图孤儿结果：跳过变空消息，保持 assistant -> tool A -> tool B -> user(imgA) -> user(imgB)
+resolvedOrder.length = 0
+const sandwiched = await request([
+  { role: 'assistant', content: [call('A'), call('B')] },
+  { role: 'tool', toolCallId: 'A', content: [image('img-A'), { type: 'text', text: 'out A' }] },
+  { role: 'tool', toolCallId: 'A', content: [image('img-dup'), { type: 'text', text: 'dup A' }] },
+  { role: 'tool', toolCallId: 'orphan-X', content: [image('img-X'), { type: 'text', text: 'orphan X' }] },
+  { role: 'tool', toolCallId: 'B', content: [image('img-B'), { type: 'text', text: 'out B' }] },
+], trackImage)
+check('夹杂重复/孤儿结果时不插入空 user，角色顺序为 assistant,tool,tool,user,user',
+  sandwiched.params.messages.map(m => m.role).join(',') === 'assistant,tool,tool,user,user',
+  JSON.stringify(sandwiched.params.messages.map(m => m.role)))
+check('工具结果内容保持 out A 与 out B（不被重复项覆盖）',
+  sandwiched.params.messages[1].content[0].output.value === 'out A'
+  && sandwiched.params.messages[2].content[0].output.value === 'out B',
+  JSON.stringify([sandwiched.params.messages[1], sandwiched.params.messages[2]]))
+check('仅解析有效图片 img-A 与 img-B，孤儿/重复图零读取且位于 tool 之后',
+  resolvedOrder.join(',') === 'img-A,img-B'
+  && sandwiched.params.messages[3].content[0].image === 'data:image/png;base64,img-A'
+  && sandwiched.params.messages[4].content[0].image === 'data:image/png;base64,img-B',
+  JSON.stringify({ resolvedOrder, tail: sandwiched.params.messages.slice(3) }))
+
+// 2. 自愈删掉首个独立工具对 A 后，不留空 user、不打断 assistant(B) -> tool(B)
+resolvedOrder.length = 0
+const healedFirst = await request([
+  { role: 'assistant', content: [call('A'), call('B')] },
+  { role: 'tool', toolCallId: 'A', content: [image('img-A'), { type: 'text', text: 'out A' }] },
+  { role: 'tool', toolCallId: 'B', content: [image('img-B'), { type: 'text', text: 'out B' }] },
+], trackImage, { dropToolCallIds: new Set(['A']) })
+check('自愈删首对后不插空 user，角色顺序为 assistant,tool,user',
+  healedFirst.params.messages.map(m => m.role).join(',') === 'assistant,tool,user',
+  JSON.stringify(healedFirst.params.messages.map(m => m.role)))
+check('自愈删首对后只保留 B 的调用、结果与图片',
+  rounds(pairingOf(healedFirst).calls) === 'B'
+  && rounds(pairingOf(healedFirst).results) === 'B'
+  && healedFirst.params.messages[1].content[0].output.value === 'out B'
+  && resolvedOrder.join(',') === 'img-B',
+  JSON.stringify({ pairing: pairingOf(healedFirst), resolvedOrder }))
+
+// 3. 原本就是空 user 消息仍保留空占位
+resolvedOrder.length = 0
+const deepOrphan = await request([
+  { role: 'assistant', content: [call('valid')] },
+  { role: 'user', content: [{ type: 'tool-result', toolCallId: 'valid', content: [
+    image('kept'), { type: 'tool-result', toolCallId: 'unknown', content: [image('discarded')] },
+  ] }] },
+], trackImage)
+check('已配对结果中的多层孤儿图不读取也不发送',
+  resolvedOrder.join() === 'kept' && !JSON.stringify(deepOrphan).includes('discarded'))
+
+const genuineEmpty = await request([{ role: 'user', content: [] }])
+check('原生空 user 消息仍保留空字符串占位',
+  genuineEmpty.params.messages.length === 1 && genuineEmpty.params.messages[0].role === 'user' && genuineEmpty.params.messages[0].content === '',
+  JSON.stringify(genuineEmpty.params.messages))
+
+// 4. 跨轮同 id（如两轮都缺 id 生成 call-1）：按轮配对并一致重命名，保留两轮内容与图片
+resolvedOrder.length = 0
+const sameIdTurns = await request([
+  { role: 'assistant', content: [{ type: 'tool-call', id: 'call-1', name: 'read_file', arguments: '{"file":"a"}' }] },
+  { role: 'tool', toolCallId: 'call-1', content: [image('img-1'), { type: 'text', text: 'res-a' }] },
+  { role: 'assistant', content: [{ type: 'tool-call', id: 'call-1', name: 'read_file', arguments: '{"file":"b"}' }] },
+  { role: 'tool', toolCallId: 'call-1', content: [image('img-2'), { type: 'text', text: 'res-b' }] },
+], trackImage)
+check('两轮同 id 保留完整 6 条消息顺序 assistant,tool,user,assistant,tool,user',
+  sameIdTurns.params.messages.map(m => m.role).join(',') === 'assistant,tool,user,assistant,tool,user',
+  JSON.stringify(sameIdTurns.params.messages.map(m => m.role)))
+check('两轮同 id 两侧一致重命名为 call-1 与 call-1-2',
+  rounds(pairingOf(sameIdTurns).calls) === 'call-1,call-1-2'
+  && rounds(pairingOf(sameIdTurns).results) === 'call-1,call-1-2',
+  JSON.stringify(pairingOf(sameIdTurns)))
+check('两轮参数、结果文本与图片均完整保留',
+  sameIdTurns.params.messages[0].content[0].input.file === 'a'
+  && sameIdTurns.params.messages[1].content[0].output.value === 'res-a'
+  && sameIdTurns.params.messages[2].content[0].image === 'data:image/png;base64,img-1'
+  && sameIdTurns.params.messages[3].content[0].input.file === 'b'
+  && sameIdTurns.params.messages[4].content[0].output.value === 'res-b'
+  && sameIdTurns.params.messages[5].content[0].image === 'data:image/png;base64,img-2',
+  JSON.stringify(sameIdTurns.params.messages))
+
+// 5. 跨轮重命名避开历史中已存在的 call-1-2
+const avoidCollision = await request([
+  { role: 'assistant', content: [call('call-1')] }, standalone('call-1', 'turn-1'),
+  { role: 'assistant', content: [call('call-1')] }, standalone('call-1', 'turn-2'),
+  { role: 'assistant', content: [call('call-1-2')] }, standalone('call-1-2', 'turn-3'),
+])
+check('跨轮重命名跳过后续回合已占用的 call-1-2',
+  rounds(pairingOf(avoidCollision).calls) === 'call-1,call-1-3,call-1-2'
+  && rounds(pairingOf(avoidCollision).results) === 'call-1,call-1-3,call-1-2',
+  JSON.stringify(pairingOf(avoidCollision)))
+
+// 6. 自愈按线缆 id 仅丢弃第二轮 call-1-2，不误伤第一轮 call-1
+const healTurn2 = await request([
+  { role: 'assistant', content: [call('call-1')] }, standalone('call-1', 'turn-1'),
+  { role: 'assistant', content: [call('call-1')] }, standalone('call-1', 'turn-2'),
+], undefined, { dropToolCallIds: new Set(['call-1-2']) })
+check('按线缆 id 丢弃第二轮 call-1-2 时第一轮 call-1 完好保留',
+  healTurn2.params.messages.map(m => m.role).join(',') === 'assistant,tool'
+  && rounds(pairingOf(healTurn2).calls) === 'call-1'
+  && healTurn2.params.messages[1].content[0].output.value === 'turn-1',
+  JSON.stringify(healTurn2.params.messages))
+
+// 7. 陈旧结果先于同 id 调用出现：丢弃陈旧结果，配对本轮真实结果
+const staleFirst = await request([
+  standalone('call-1', 'stale-old'),
+  { role: 'assistant', content: [{ type: 'tool-call', id: 'call-1', name: 'read_file', arguments: '{"file":"real"}' }] },
+  standalone('call-1', 'real-result'),
+])
+check('先于调用出现的陈旧结果被丢弃，保留本轮真实结果',
+  staleFirst.params.messages.map(m => m.role).join(',') === 'assistant,tool'
+  && staleFirst.params.messages[1].content[0].output.value === 'real-result',
+  JSON.stringify(staleFirst.params.messages))
+
+// 8. 仅有先于调用的陈旧结果、调用后无结果：两侧均丢弃
+const staleOnly = await request([
+  standalone('call-1', 'stale-old'),
+  { role: 'assistant', content: [call('call-1')] },
+])
+check('调用后缺结果时不借用先前的陈旧结果', staleOnly.params.messages.length === 0, JSON.stringify(staleOnly.params.messages))
+
+// 9. 普通 user 消息打断后的迟到结果不跨轮配对
+const brokenByUser = await request([
+  { role: 'assistant', content: [call('c1')] },
+  { role: 'user', content: [{ type: 'text', text: '换个问题' }] },
+  standalone('c1', 'late-result'),
+])
+check('被普通 user 打断的调用与迟到结果不配对',
+  brokenByUser.params.messages.length === 1
+  && brokenByUser.params.messages[0].role === 'user'
+  && brokenByUser.params.messages[0].content === '换个问题',
+  JSON.stringify(brokenByUser.params.messages))
 
 /* ---------- [A] 工具调用双射 ---------- */
 console.log('[A] 工具调用双射（issue #5）')
@@ -223,6 +363,38 @@ check('不同会话不同 id', a !== c)
 const fallback = cliSessionIdFor(undefined)
 check('没有会话身份时退回进程级常量', cliShape.test(fallback) && fallback === cliSessionIdFor(''), fallback)
 check('不再出现旧的 cli-<时间戳> 形状', !a.startsWith('cli-') && !fallback.startsWith('cli-'))
+
+/* ---------- [D] B4：统一错误分类（结构化码 → 具体语义 → 宽泛关键词） ---------- */
+console.log('[D] B4 统一错误分类')
+
+check('流内 maximum context length exceeded → CONTEXT_WINDOW_EXCEEDED',
+  streamErrorCode({ type: 'error', error: { type: 'server_error', message: 'maximum context length exceeded' } }, 'maximum context length exceeded') === 'CONTEXT_WINDOW_EXCEEDED')
+check('流内 MODEL_NOT_IN_PLAN → PERMISSION',
+  streamErrorCode({ type: 'error', error: { type: 'server_error', message: 'MODEL_NOT_IN_PLAN' } }, 'MODEL_NOT_IN_PLAN') === 'PERMISSION')
+check('流内 forbidden: MODEL_NOT_IN_PLAN → PERMISSION',
+  streamErrorCode({ type: 'error', error: { type: 'auth_error', message: 'forbidden: MODEL_NOT_IN_PLAN' } }, 'forbidden: MODEL_NOT_IN_PLAN') === 'PERMISSION')
+check('流内 Invalid API key → AUTH（不被 invalid 吞成 INVALID_REQUEST）',
+  streamErrorCode({ type: 'error', error: { type: 'server_error', message: 'Invalid API key' } }, 'Invalid API key') === 'AUTH')
+check('流内普通参数过长 → INVALID_REQUEST（不误判为 CONTEXT_WINDOW_EXCEEDED）',
+  streamErrorCode({ type: 'error', error: { type: 'server_error', message: "parameter 'name' is too long" } }, "parameter 'name' is too long") === 'INVALID_REQUEST')
+check('流内 TPM 限流 → RATE_LIMIT（不误判为 CONTEXT_WINDOW_EXCEEDED）',
+  streamErrorCode({ type: 'error', error: { type: 'server_error', message: 'rate limit exceeded: too many tokens per minute' } }, 'rate limit exceeded: too many tokens per minute') === 'RATE_LIMIT')
+check('结构化 code 优先：context_length_exceeded 盖过 invalid_request_error',
+  streamErrorCode({ type: 'error', error: { type: 'invalid_request_error', code: 'context_length_exceeded', message: 'limit exceeded' } }, 'limit exceeded') === 'CONTEXT_WINDOW_EXCEEDED')
+check('结构化 code 优先：invalid_api_key → AUTH',
+  streamErrorCode({ type: 'error', error: { type: 'invalid_request_error', code: 'invalid_api_key', message: 'bad request' } }, 'bad request') === 'AUTH')
+check('HTTP 400 上下文超限 → CONTEXT_WINDOW_EXCEEDED',
+  httpErrorCode(400, JSON.stringify({ error: { code: 'context_length_exceeded', message: 'maximum context length exceeded' } })) === 'CONTEXT_WINDOW_EXCEEDED')
+check('HTTP 400 普通参数过长 → INVALID_REQUEST',
+  httpErrorCode(400, JSON.stringify({ error: { message: "parameter 'query' is too long" } })) === 'INVALID_REQUEST')
+check('HTTP 401 Invalid API key → AUTH',
+  httpErrorCode(401, JSON.stringify({ error: { message: 'Invalid API key' } })) === 'AUTH')
+check('HTTP 403 forbidden: MODEL_NOT_IN_PLAN → PERMISSION',
+  httpErrorCode(403, JSON.stringify({ error: { message: 'forbidden: MODEL_NOT_IN_PLAN' } })) === 'PERMISSION')
+check('HTTP 500 包装 MODEL_NOT_IN_PLAN → PERMISSION',
+  httpErrorCode(500, JSON.stringify({ error: { type: 'server_error', message: 'MODEL_NOT_IN_PLAN' } })) === 'PERMISSION')
+check('HTTP 502 普通上游报错 → SERVER',
+  httpErrorCode(502, 'Bad Gateway: invalid response from upstream') === 'SERVER')
 
 if (failures.length > 0) {
   console.error('\n协议测试失败 ' + failures.length + ' 项：\n - ' + failures.join('\n - '))

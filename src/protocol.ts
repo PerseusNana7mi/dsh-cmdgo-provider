@@ -17,6 +17,10 @@
  * @module commandcode-go/protocol
  */
 
+import {
+  CONTEXT_WINDOW_EXCEEDED_CODE,
+  isContextWindowExceededError,
+} from '@deepseek-ai/dsh-llm'
 import type {
   ContentBlock as HostContentBlock,
   FinishReason,
@@ -203,30 +207,29 @@ function toolResultOutput(
 /**
  * 序列化一条 assistant 消息。
  *
- * `pairing` 是双射视图（见 {@link ToolPairing}）：**没有对应结果的工具调用必须丢掉**，
- * 同一个调用 id 只发一次，自愈点名过的 id 也丢掉。
- * 网关对「有 tool-call 却没有对应 tool 结果」是硬错误——实测返回
- * `{"type":"error","error":{"type":"server_error","message":"Tool result is missing for tool call …"}}`
- * 且不带 finish-step。长时间会话被压缩、或工具执行被中断时，历史里很容易出现这种
- * 孤儿调用；丢掉它比让整轮失败好。
+ * `pairing` 是按调用所在轮建立的双射视图（见 {@link ToolPairing}）：没有同轮对应结果的
+ * 工具调用会被丢掉，同轮重复调用只发一次，跨轮同 id 两侧一致重命名，自愈点名的线缆 id
+ * 两侧一起丢掉。
  */
-function serializeAssistant(message: Message, pairing?: ToolPairing): Extract<CcMessage, { role: 'assistant' }> | undefined {
+function serializeAssistant(
+  message: Message,
+  msgIndex: number,
+  pairing?: ToolPairing,
+): Extract<CcMessage, { role: 'assistant' }> | undefined {
   const parts: Extract<CcMessage, { role: 'assistant' }>['content'] = []
-  for (const block of message.content) {
+  const callIds = pairing?.calls.get(msgIndex)
+  for (let blockIndex = 0; blockIndex < message.content.length; blockIndex++) {
+    const block = message.content[blockIndex]
     if (block.type === 'text') {
       parts.push({ type: 'text', text: block.text })
     } else if (block.type === 'reasoning') {
       parts.push({ type: 'reasoning', text: block.text })
     } else if (block.type === 'tool-call') {
-      if (pairing !== undefined) {
-        if (pairing.dropIds.has(block.id)) continue
-        if (!pairing.resultIds.has(block.id)) continue
-        if (pairing.emittedCalls.has(block.id)) continue
-        pairing.emittedCalls.add(block.id)
-      }
+      const wireId = pairing === undefined ? block.id : callIds?.get(blockIndex)
+      if (wireId === undefined) continue
       parts.push({
         type: 'tool-call',
-        toolCallId: block.id,
+        toolCallId: wireId,
         toolName: block.name,
         input: safeParseJson(block.arguments),
       })
@@ -237,67 +240,123 @@ function serializeAssistant(message: Message, pairing?: ToolPairing): Extract<Cc
   return { role: 'assistant', content: parts }
 }
 
-/** 收集全部工具结果的 toolCallId（含嵌在 tool-result 内容里的）。 */
-function collectToolResultIds(messages: readonly Message[]): Set<string> {
-  const ids = new Set<string>()
-  const walk = (blocks: readonly ContentBlock[]): void => {
-    for (const block of blocks) {
-      if (block.type === 'tool-result') {
-        ids.add(block.toolCallId)
-        walk(block.content)
-      }
-    }
-  }
-  for (const message of messages) walk(message.content)
-  return ids
-}
-
-/** 收集全部工具调用 id（assistant 消息里声明的）。 */
-function collectToolCallIds(messages: readonly Message[]): Set<string> {
-  const ids = new Set<string>()
-  const walk = (blocks: readonly ContentBlock[]): void => {
-    for (const block of blocks) {
-      if (block.type === 'tool-call') ids.add(block.id)
-      else if (block.type === 'tool-result') walk(block.content)
-    }
-  }
-  for (const message of messages) walk(message.content)
-  return ids
-}
-
 const NO_IDS: ReadonlySet<string> = new Set()
 
 /**
- * 工具调用 / 结果的双射视图。
+ * 按调用所在轮建立的工具调用 / 结果双射视图。
  *
- * 网关对请求形状是硬校验：assistant 里出现的每个 `tool-call` 都必须**恰好**有
- * 一条同 id 的 `tool-result`，反之亦然。历史被压缩、工具执行中断、或网关把
- * 同一个调用连发两次（harness 按 index 组装 → 两个同 id 的调用）都会破坏这个
- * 不变量，而破坏之后**每一轮请求都会带着坏形状重发**，会话就永久卡死
- * （issue #5）。这里把它修在发出前：
- *
- * - `resultIds`：没有结果的调用直接丢掉（避免 `Tool result is missing`）；
- * - `callIds`：没有对应调用的结果也丢掉（反向孤儿，同样破坏形状）；
- * - `emittedCalls` / `emittedResults`：同一个 id 两侧都只发一次，让双射成立；
- * - `dropIds`：自愈重试时被网关点名「缺结果」的 id，两侧一起丢。
+ * 网关要求 assistant 的每个 `tool-call` 后紧邻同 id 的 `tool-result`，且线缆上不能有
+ * 重复 id 或反向孤儿：
+ * - 仅在当前 `assistant` 消息与紧随其后的连续工具结果段内配对（跳过 `system` 消息），
+ *   先于调用出现的陈旧结果或跨普通 `user` 消息的孤儿结果直接丢弃；
+ * - 同轮内重复的调用或结果只保留首次出现的一对；
+ * - 不同回合出现相同原始 id（如多轮缺 id 都合成 `call-1`）时，为后续回合分配不冲突的
+ *   线缆 id（如 `call-1-2`）并在调用与结果两侧一致重命名，保留各回合有效内容；
+ * - 线缆 id 分配不依赖 `dropIds`，再按 `dropIds` 剔除自愈点名的线缆 id，避免重排其余回合。
  */
 interface ToolPairing {
-  resultIds: ReadonlySet<string>
-  callIds: ReadonlySet<string>
-  dropIds: ReadonlySet<string>
-  emittedCalls: Set<string>
-  emittedResults: Set<string>
+  /** assistant 消息下标 → (block 下标 → 线缆 toolCallId) */
+  calls: Map<number, Map<number, string>>
+  /** 含工具结果的消息下标 → (block 下标 → 线缆 toolCallId) */
+  results: Map<number, Map<number, string>>
 }
 
-/** 建立一条消息列表的双射视图。 */
-function pairingFor(messages: readonly Message[], dropIds?: ReadonlySet<string>): ToolPairing {
-  return {
-    resultIds: collectToolResultIds(messages),
-    callIds: collectToolCallIds(messages),
-    dropIds: dropIds ?? NO_IDS,
-    emittedCalls: new Set(),
-    emittedResults: new Set(),
+function hasToolResultBlock(message: Message): boolean {
+  return message.content.some(block => block.type === 'tool-result')
+}
+
+/** 收集历史中所有 assistant 声明过的原始工具调用 id，避免跨轮重命名撞车。 */
+function collectAllOriginalCallIds(messages: readonly Message[]): Set<string> {
+  const ids = new Set<string>()
+  for (const message of messages) {
+    if (message.role !== 'assistant') continue
+    for (const block of message.content) {
+      if (block.type === 'tool-call') ids.add(block.id)
+    }
   }
+  return ids
+}
+
+/** 按轮建立消息列表的双射视图与线缆 id 映射。 */
+function pairingFor(messages: readonly Message[], dropIds?: ReadonlySet<string>): ToolPairing {
+  const drop = dropIds ?? NO_IDS
+  const allOriginalIds = collectAllOriginalCallIds(messages)
+  const usedWireIds = new Set<string>()
+  const nextSuffix = new Map<string, number>()
+  const calls = new Map<number, Map<number, string>>()
+  const results = new Map<number, Map<number, string>>()
+
+  const allocateWireId = (originalId: string): string => {
+    if (!usedWireIds.has(originalId)) {
+      usedWireIds.add(originalId)
+      return originalId
+    }
+    for (let suffix = nextSuffix.get(originalId) ?? 2; ; suffix++) {
+      const candidate = `${originalId}-${suffix}`
+      if (!usedWireIds.has(candidate) && !allOriginalIds.has(candidate)) {
+        nextSuffix.set(originalId, suffix + 1)
+        usedWireIds.add(candidate)
+        return candidate
+      }
+    }
+  }
+
+  for (let i = 0; i < messages.length;) {
+    const message = messages[i]
+    if (message.role !== 'assistant') {
+      i += 1
+      continue
+    }
+
+    const turnCalls: Array<{ blockIndex: number; id: string }> = []
+    const seenTurnCalls = new Set<string>()
+    for (let blockIndex = 0; blockIndex < message.content.length; blockIndex++) {
+      const block = message.content[blockIndex]
+      if (block.type !== 'tool-call' || seenTurnCalls.has(block.id)) continue
+      seenTurnCalls.add(block.id)
+      turnCalls.push({ blockIndex, id: block.id })
+    }
+
+    const turnResults = new Map<string, { msgIndex: number; blockIndex: number }>()
+    let j = i + 1
+    while (j < messages.length) {
+      const next = messages[j]
+      if (next.role === 'system') {
+        j += 1
+        continue
+      }
+      if (next.role === 'assistant' || !hasToolResultBlock(next)) break
+      for (let blockIndex = 0; blockIndex < next.content.length; blockIndex++) {
+        const block = next.content[blockIndex]
+        if (block.type !== 'tool-result' || turnResults.has(block.toolCallId)) continue
+        turnResults.set(block.toolCallId, { msgIndex: j, blockIndex })
+      }
+      j += 1
+    }
+
+    for (const call of turnCalls) {
+      const matched = turnResults.get(call.id)
+      if (matched === undefined) continue
+      const wireId = allocateWireId(call.id)
+      if (drop.has(wireId)) continue
+      let callMap = calls.get(i)
+      if (callMap === undefined) {
+        callMap = new Map()
+        calls.set(i, callMap)
+      }
+      callMap.set(call.blockIndex, wireId)
+      let resultMap = results.get(matched.msgIndex)
+      if (resultMap === undefined) {
+        resultMap = new Map()
+        results.set(matched.msgIndex, resultMap)
+      }
+      resultMap.set(matched.blockIndex, wireId)
+    }
+
+    i = j
+  }
+
+  return { calls, results }
 }
 
 function safeParseJson(raw: string): unknown {
@@ -308,20 +367,15 @@ function safeParseJson(raw: string): unknown {
   }
 }
 
-/**
- * Collect every image block in a message, descending into tool-result content
- * exactly like the harness's own `contentHasImage` does — but only for tool
- * results that survive serialization (`kept`), so an image never rides into the
- * request without the result that carried it.
- */
-function collectImages(blocks: readonly ContentBlock[], kept?: ReadonlySet<ContentBlock>): ImageBlock[] {
+/** Only top-level results can have been paired. Ignore deeper, unpaired result subtrees. */
+function collectImages(blocks: readonly ContentBlock[], kept: ReadonlySet<number>): ImageBlock[] {
   const found: ImageBlock[] = []
-  for (const block of blocks) {
+  blocks.forEach((block, index) => {
     if (block.type === 'image') found.push(block)
-    else if (block.type === 'tool-result' && (kept === undefined || kept.has(block))) {
-      found.push(...collectImages(block.content, kept))
+    if (block.type === 'tool-result' && kept.has(index)) {
+      for (const child of block.content) if (child.type === 'image') found.push(child)
     }
-  }
+  })
   return found
 }
 
@@ -380,41 +434,43 @@ interface SerializedUser {
   tool?: Extract<CcMessage, { role: 'tool' }>
   /** 紧随其后的文本/图片（`user` 角色）；都没有时为 undefined。 */
   follow?: Extract<CcMessage, { role: 'user' }>
+  /** 原消息是否包含过 tool-result（被全部过滤时应跳过，不补空 user 也不打断连续 tool 段）。 */
+  hadToolResult: boolean
 }
 
 async function serializeUser(
   message: Message,
+  msgIndex: number,
   resolveImage?: ImageResolver,
   pairing?: ToolPairing,
   signal?: AbortSignal,
 ): Promise<SerializedUser> {
-  const out: SerializedUser = {}
-  const kept: Array<Extract<ContentBlock, { type: 'tool-result' }>> = []
-  const keptBlocks = new Set<ContentBlock>()
-  for (const block of message.content) {
+  const out: SerializedUser = { hadToolResult: false }
+  const kept: Array<{ wireId: string; result: Extract<ContentBlock, { type: 'tool-result' }> }> = []
+  const keptResultIndices = new Set<number>()
+  const resultIds = pairing?.results.get(msgIndex)
+  for (let blockIndex = 0; blockIndex < message.content.length; blockIndex++) {
+    const block = message.content[blockIndex]
     if (block.type !== 'tool-result') continue
-    if (pairing !== undefined) {
-      if (pairing.dropIds.has(block.toolCallId)) continue
-      if (!pairing.callIds.has(block.toolCallId)) continue
-      if (pairing.emittedResults.has(block.toolCallId)) continue
-      pairing.emittedResults.add(block.toolCallId)
-    }
-    keptBlocks.add(block)
-    kept.push(block)
+    out.hadToolResult = true
+    const wireId = pairing === undefined ? block.toolCallId : resultIds?.get(blockIndex)
+    if (wireId === undefined) continue
+    keptResultIndices.add(blockIndex)
+    kept.push({ wireId, result: block })
   }
   if (kept.length > 0) {
     out.tool = {
       role: 'tool',
-      content: kept.map(result => ({
+      content: kept.map(({ wireId, result }) => ({
         type: 'tool-result' as const,
-        toolCallId: result.toolCallId,
+        toolCallId: wireId,
         toolName: 'unknown',
         output: toolResultOutput(result),
       })),
     }
   }
   const text = flattenText(message.content)
-  const images = await imageParts(collectImages(message.content, keptBlocks), resolveImage, signal)
+  const images = await imageParts(collectImages(message.content, keptResultIndices), resolveImage, signal)
   if (text.length > 0 || images.length > 0) {
     const parts: CcUserPart[] = [
       ...(text.length > 0 ? [{ type: 'text' as const, text }] : []),
@@ -426,8 +482,10 @@ async function serializeUser(
       content: single !== undefined && single.type === 'text' ? single.text : parts,
     }
   }
-  // 空消息也要占位，否则整轮会塌陷。
-  if (out.tool === undefined && out.follow === undefined) out.follow = { role: 'user', content: '' }
+  // 只有原本就是空 user 消息时才补占位；若因过滤孤儿/重复/自愈 tool-result 而变空，直接跳过。
+  if (!out.hadToolResult && out.tool === undefined && out.follow === undefined) {
+    out.follow = { role: 'user', content: '' }
+  }
   return out
 }
 
@@ -491,20 +549,21 @@ export async function buildRequest(
   const flushDeferred = (): void => {
     if (deferred.length > 0) messages.push(...deferred.splice(0, deferred.length))
   }
-  for (const message of history) {
+  for (let msgIndex = 0; msgIndex < history.length; msgIndex++) {
+    const message = history[msgIndex]
     if (message.role === 'system') {
       system += (system ? '\n\n' : '') + flattenText(message.content)
       continue
     }
     if (message.role === 'assistant') {
       flushDeferred()
-      const serialized = serializeAssistant(message, pairing)
+      const serialized = serializeAssistant(message, msgIndex, pairing)
       if (serialized !== undefined) messages.push(serialized)
       continue
     }
-    const { tool, follow } = await serializeUser(message, resolveImage, pairing, options.signal)
-    if (tool !== undefined) {
-      messages.push(tool)
+    const { tool, follow, hadToolResult } = await serializeUser(message, msgIndex, resolveImage, pairing, options.signal)
+    if (hadToolResult) {
+      if (tool !== undefined) messages.push(tool)
       if (follow !== undefined) deferred.push(follow)
     } else {
       flushDeferred()
@@ -632,49 +691,132 @@ export function usageSummary(event: CcStreamEvent): CcUsageSummary | undefined {
  *
  * @returns the message, or undefined when the part carries none.
  */
-export function streamErrorText(event: CcStreamEvent): string | undefined {
-  const direct = event.errorText ?? event.message
-  if (typeof direct === 'string' && direct.length > 0) return direct
-  const nested = event.error
-  if (typeof nested === 'string' && nested.length > 0) return nested
-  if (isRecord(nested)) {
-    for (const key of ['message', 'errorText', 'detail'] as const) {
-      const value = nested[key]
-      if (typeof value === 'string' && value.length > 0) return value
+export function streamErrorText(event: Record<string, unknown>): string | undefined {
+  // Gateways often wrap the real cause in a generic "Forbidden" or "Bad request".
+  const parts = new Set<string>()
+  let current: unknown = event
+  for (let depth = 0; depth < 3 && isRecord(current); depth++) {
+    for (const text of [current.errorText, current.message, current.detail, current.error]) {
+      if (typeof text === 'string' && text.trim()) parts.add(text.trim())
     }
-    // 再嵌一层（如 {error:{error:{message}}}）。
-    const deeper = nested.error
-    if (isRecord(deeper) && typeof deeper.message === 'string' && deeper.message.length > 0) {
-      return deeper.message
-    }
+    current = current.error
   }
-  return undefined
+  return parts.size ? [...parts].join(' / ') : undefined
 }
 
-/**
- * Map a gateway stream error part to a stable harness failure code.
- *
- * Request-shape faults ("Tool result is missing", invalid parameters) must NOT
- * be classified as failover-worthy: retrying them on another account only
- * burns quota on a request that can never succeed.
- */
-export function streamErrorCode(event: CcStreamEvent, message: string): string {
-  // 与 HTTP 403 保持一致。套餐权限不足即使带有 forbidden，也不能触发切号。
-  const error = isRecord(event.error) ? event.error : undefined
-  if ([event.code, error?.code, error?.type].some(code => code === 'MODEL_NOT_IN_PLAN' || code === 'PERMISSION')
-    || /\bMODEL_NOT_IN_PLAN\b/i.test(message)) return 'PERMISSION'
-  const text = message.toLowerCase()
-  if (/tool result is missing|invalid|malformed|unsupported|required|must be|too (long|large)/.test(text)) {
+const PERMISSION_CODES = new Set(['model_not_in_plan', 'permission', 'permission_denied'])
+const CONTEXT_OVERFLOW_CODES = new Set([
+  'context_length_exceeded',
+  'context_window_exceeded',
+  'model_context_window_exceeded',
+  'prompt_too_long',
+  'token_limit_exceeded',
+])
+const AUTH_CODES = new Set([
+  'auth',
+  'invalid_credential',
+  'invalid_api_key',
+  'authentication_error',
+  'unauthorized',
+  'auth_error',
+  'invalid_token',
+  'expired_token',
+  'token_expired',
+  'invalid_auth',
+  'missing_api_key',
+])
+const RATE_LIMIT_CODES = new Set([
+  'rate_limit_error',
+  'rate_limit_exceeded',
+  'rate_limit',
+  'too_many_requests',
+  'quota_exceeded',
+  'usage_limit_exceeded',
+  'insufficient_quota',
+])
+const INVALID_REQUEST_CODES = new Set([
+  'invalid_request_error',
+  'invalid_request',
+  'bad_request',
+  'validation_error',
+  'invalid_reasoning_effort',
+  'invalid_argument',
+  'unsupported_parameter',
+  'missing_required_parameter',
+])
+
+const RATE_LIMIT_TEXT = /\brate[\s_-]?limit|\btoo\s+many\s+requests\b|\b(?:tokens?|requests?)\s+per\s+(?:minute|second|hour|day)\b|\b(?:rpm|tpm)\b/i
+const QUOTA_LIMIT_TEXT = /\b(?:quota|usage[\s_-]?limit|credits?|budget)s?\b.{0,32}\b(?:exceeded|exhausted|reached|depleted)\b|\b(?:insufficient|out\s+of)\s+(?:quota|credits?|balance|budget)\b|\busage[\s_-]?limit\b/i
+const CONTEXT_OVERFLOW_TEXT = /\b(?:prompt|input|messages?|conversation)\s+(?:is\s+|are\s+)?too\s+long\b|\btoo\s+many\s+tokens\b|\b(?:context(?:\s+(?:length|window|size))?|token)\s+limit\s+(?:exceeded|reached)\b|\bexceeds?\s+(?:the\s+)?(?:token limit|context (?:window|length|size))\b|\bcontext window of \d+ tokens\b.*\brequest\b/i
+const AUTH_TEXT = /\b(?:invalid|expired|revoked|missing)\s+(?:api[\s_-]?key|access[\s_-]?token|bearer(?:\s+token)?|auth(?:entication)?(?:\s+token)?|credentials?)\b|\b(?:api[\s_-]?key|access[\s_-]?token|auth(?:entication)?\s+token|token|credentials?)\s+(?:is\s+|has\s+)?(?:invalid|expired|revoked)\b|\b(?:unauthori[sz]ed|authentication\s+(?:failed|error|required)|not\s+authenticated|forbidden)\b/i
+
+/** 从错误事件或 JSON 响应体中提取结构化错误码与类型。 */
+function extractStructuredErrorCodes(record: Record<string, unknown>): string[] {
+  const raw: unknown[] = [record.code, record.type === 'error' ? undefined : record.type]
+  const nested = isRecord(record.error) ? record.error : undefined
+  if (nested !== undefined) {
+    raw.push(nested.code, nested.type)
+    const deeper = isRecord(nested.error) ? nested.error : undefined
+    if (deeper !== undefined) raw.push(deeper.code, deeper.type)
+  }
+  const codes: string[] = []
+  for (const item of raw) {
+    if (typeof item === 'string' && item.length > 0) codes.push(item)
+  }
+  return codes
+}
+
+/** Specific codes and causes outrank transport status and generic wrapper words. */
+function classifyErrorSemantics(codes: readonly string[], message: string, status?: number): string {
+  const lower = codes.map(code => code.toLowerCase())
+  const has = (set: Set<string>) => lower.some(code => set.has(code))
+  if (has(PERMISSION_CODES) || /\bmodel_not_in_plan\b|\bpermission denied\b/i.test(message)) return 'PERMISSION'
+  if (has(CONTEXT_OVERFLOW_CODES)) return CONTEXT_WINDOW_EXCEEDED_CODE
+  if (has(AUTH_CODES)) return 'AUTH'
+  if (has(RATE_LIMIT_CODES)) return 'RATE_LIMIT'
+  if (lower.some(code => INVALID_REQUEST_CODES.has(code) && code !== 'invalid_request_error')) return 'INVALID_REQUEST'
+  if (/tool result is missing/i.test(message)) return 'INVALID_REQUEST'
+
+  if (/\b(?:parameter|field|argument)\s+[^\n]{1,60}\btoo\s+(?:long|large)\b/i.test(message)) return 'INVALID_REQUEST'
+  if (isContextWindowExceededError([...codes, message].join(' '))) return CONTEXT_WINDOW_EXCEEDED_CODE
+  if (/\b(?:tokens?|requests?)\s+per\s+(minute|second|hour|day)\b|\b(?:rpm|tpm)\b/i.test(message)) return 'RATE_LIMIT'
+  if (CONTEXT_OVERFLOW_TEXT.test(message)) return CONTEXT_WINDOW_EXCEEDED_CODE
+  if (/\b(?:invalid|unsupported|missing|malformed)\s+(?:parameter|argument|field|value|input|request)\b|\badditional properties\b/i.test(message)) {
     return 'INVALID_REQUEST'
   }
-  if (/rate ?limit|quota|too many requests|usage limit|exceeded/.test(text)) return 'RATE_LIMIT'
-  if (/unauthor|forbidden|invalid api key|expired/.test(text)) return 'AUTH'
-  if (/context|token limit|too many tokens/.test(text)) return 'CONTEXT_WINDOW_EXCEEDED'
-  if (/overload|unavailable|internal|server error|timeout|upstream/.test(text)) return 'SERVER'
-  const kind = typeof error?.type === 'string' ? error.type.toLowerCase() : ''
-  if (kind.includes('server')) return 'SERVER'
-  if (kind.includes('auth')) return 'AUTH'
+  if (AUTH_TEXT.test(message) && !/\bforbidden\b/i.test(message)) return 'AUTH'
+  if (has(INVALID_REQUEST_CODES)) return 'INVALID_REQUEST'
+  if (RATE_LIMIT_TEXT.test(message) || QUOTA_LIMIT_TEXT.test(message)) return 'RATE_LIMIT'
+  if (status === 401 || status === 403) return 'AUTH'
+  if (status === 429) return 'RATE_LIMIT'
+  if (status === 400) return 'INVALID_REQUEST'
+  if (status !== undefined) return status >= 500 ? 'SERVER' : 'HTTP_' + status
+
+  if (/\b(?:invalid|malformed|unsupported|required|must\s+be|too\s+(?:long|large))\b/i.test(message)) {
+    return 'INVALID_REQUEST'
+  }
+  if (AUTH_TEXT.test(message)) return 'AUTH'
   return 'SERVER'
+}
+
+export function streamErrorCode(event: CcStreamEvent, message: string): string {
+  return classifyErrorSemantics(extractStructuredErrorCodes(event), streamErrorText(event) ?? message)
+}
+
+/** Decode HTTP errors once, so repair and classification see the same cause. */
+export function httpFailure(status: number, body: string): { code: string; message?: string } {
+  let parsed: unknown
+  try { parsed = JSON.parse(body) } catch { /* plain text */ }
+  const codes = isRecord(parsed) ? extractStructuredErrorCodes(parsed) : []
+  const message = isRecord(parsed) ? streamErrorText(parsed)
+    : typeof parsed === 'string' ? parsed : body.trim()
+  const code = classifyErrorSemantics(codes, message ?? '', status)
+  // Keep HTML/proxy pages out of the account manifest.
+  return { code, message: message && !message.startsWith('<') ? message.slice(0, 2048) : undefined }
+}
+
+export function httpErrorCode(status: number, body: string): string {
+  return httpFailure(status, body).code
 }
 
 /**
@@ -831,16 +973,7 @@ export async function* parseEventStream(stream: ReadableStream<Uint8Array>): Asy
   }
 }
 
-/** Extract the human message from a gateway error body, when present. */
+/** Compatibility helper for callers that only need the message. */
 export function gatewayErrorMessage(body: string): string | undefined {
-  try {
-    const parsed = JSON.parse(body) as unknown
-    if (isRecord(parsed) && isRecord(parsed.error)) {
-      const message = parsed.error.message
-      if (typeof message === 'string' && message.length > 0) return message
-    }
-  } catch {
-    // Not JSON; caller falls back to the HTTP status.
-  }
-  return undefined
+  return httpFailure(400, body).message
 }

@@ -15,8 +15,6 @@
 
 import {
   attributionHeaders,
-  CONTEXT_WINDOW_EXCEEDED_CODE,
-  isContextWindowExceededError,
   LlmAdapter,
   LlmError,
   ReasoningEffortId,
@@ -34,8 +32,8 @@ import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { createHash, randomUUID } from 'node:crypto'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { imageRequestTarget } from './images.js'
-import { buildRequest, CC_VERSION, DEFAULT_MAX_TOKENS, eventToChunks, gatewayErrorMessage, gatewayEventHasVisibleOutput, parseEventStream, streamErrorCode, streamErrorText, usageSummary } from './protocol.js'
-import type { CcStreamState, CcUsageSummary, ImageResolver, RequestRepair, CompatibleContentBlock as ContentBlock, CompatibleMessage as Message } from './protocol.js'
+import { buildRequest, CC_VERSION, DEFAULT_MAX_TOKENS, eventToChunks, gatewayEventHasVisibleOutput, httpFailure, parseEventStream, streamErrorCode, streamErrorText, usageSummary } from './protocol.js'
+import type { CcStreamState, CcUsageSummary, ImageResolver, RequestRepair } from './protocol.js'
 import type { ModelInputModality, ModelPricing } from './models.js'
 
 /** One catalog model advertised by the adapter. */
@@ -78,6 +76,14 @@ export interface CommandCodeGoConnectionOptions {
   retryPolicy: ResolvedRetryPolicy
 }
 
+/** A key and bookkeeping bound to the selected row for one request. */
+export interface RequestAccount {
+  apiKey: string
+  accepted?(): void
+  success?(): Promise<unknown> | void
+  failure?(message: string): Promise<unknown> | void
+}
+
 /** Constructor options for {@link CommandCodeGoAdapter}. */
 export interface CommandCodeGoAdapterOptions {
   /** Current validated connection facts; called once per operation. */
@@ -86,14 +92,16 @@ export interface CommandCodeGoAdapterOptions {
   resolveApiKey: () => Promise<string>
   /** Account-pool size; bounds per-request failover attempts (default 1). */
   poolSize?: () => number
+  /** Ordered per-request candidates. Missing or disabled keys do not consume attempts. */
+  accounts?: () => AsyncIterable<RequestAccount>
   /**
    * 被用户关闭的模型 id 集合（黑名单）。缺省时不过滤 —— 目录原样输出。
    * 只影响 {@link CommandCodeGoAdapter.listModels}，不参与请求校验。
    */
   hiddenIds?: () => ReadonlySet<string>
-  /** The gateway accepted a request under this key — clear its failure bookkeeping. */
+  /** Completed a non-empty response with this key. */
   onKeySuccess?: (apiKey: string) => void | Promise<void>
-  /** A request failed on this key before the first byte — cool the account down. */
+  /** Cool the failed account even when replay is forbidden or the pool is exhausted. */
   onKeyFailure?: (apiKey: string, message: string) => void | Promise<void>
   /**
    * Resolve harness image attachments into gateway data URLs. Absent when the
@@ -135,6 +143,25 @@ const MAX_FAILOVER_ATTEMPTS = 4
 
 /** Hard cap on history self-heals (drop a gateway-named tool call and retry). */
 const MAX_REPAIR_ATTEMPTS = 4
+
+/** 内部哨兵：自愈重建后的请求体未发生变化时中止重发，原样抛出上一次网关错误。 */
+class NoopRepairError extends Error {
+  constructor() {
+    super('repair did not change request payload')
+  }
+}
+
+/** 记录单次尝试实际发给网关的调用 ID 与序列化请求体。 */
+interface RequestDispatch {
+  sentToolCallIds: Set<string>
+  payload?: string
+}
+
+interface PendingRepair {
+  previousError: unknown
+  info: CommandCodeGoRepairInfo
+  previousPayload?: string
+}
 
 /**
  * Official CLI session-id shape: `sess_<16 lowercase hex>`, minted once per CLI
@@ -337,64 +364,79 @@ export class CommandCodeGoAdapter extends LlmAdapter {
     })
   }
 
-  /**
-   * Stream one completion. With a pooled key resolver each attempt takes the
-   * next account; failures that occur before the first emitted chunk (auth,
-   * rate limit, server, transport) fail over to another account inside the
-   * same request. Once streaming has started, errors propagate unchanged —
-   * a half-delivered answer must never be silently replayed.
-   *
-   * 另一条独立的容错路径是**历史自愈**：网关判请求形状不合法（点名某个
-   * tool-call 缺结果）时，历史里的坏形状会被每一轮重发，会话永久卡死
-   * （issue #5）。这里把网关点名的调用丢掉后用**同一个账号**重发一次——
-   * 不切账号，所以不会烧别的账号额度，只是让这个会话能继续。
-   */
-  async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    const connection = this.config.options()
-    const attempts = Math.max(1, Math.min(this.config.poolSize?.() ?? 1, MAX_FAILOVER_ATTEMPTS))
-    const dropped = new Set<string>()
-    // 只修「这一轮真的发出去的调用」：网关点名的 id 不在请求里时，删掉它什么也
-    // 改变不了，重发纯属浪费额度（现场见 issue #5 的 id 就是我们发出去的那个）。
-    const declared = declaredToolCallIds(options.messages)
-    let repairs = 0
-    // key 在循环外解析，**自愈重试因此复用同一个账号**（池化时 resolveApiKey 每次
-    // 调用都会轮询到下一个账号，不能靠"再解析一次"来保持同号）。
-    let apiKey = await this.config.resolveApiKey()
-    for (let attempt = 0; attempt < attempts; attempt++) {
-      const mayFailover = attempt < attempts - 1
-      let yielded = false
-      try {
-        for await (const chunk of this.open(options, connection, apiKey, dropped)) {
-          yielded = true
-          yield chunk
-        }
-        return
-      } catch (error: unknown) {
-        // 只修「一个字都没发出去」的请求：已经流出的内容不能悄悄重放。
-        const named = yielded ? [] : missingToolCallIds(error)
-        const fresh = named.filter(id => declared.has(id) && !dropped.has(id))
-        if (fresh.length > 0 && repairs < MAX_REPAIR_ATTEMPTS) {
-          for (const id of fresh) dropped.add(id)
-          repairs += 1
-          this.fireRepair({ toolCallIds: fresh, message: messageOf(error), model: options.model })
-          // 自愈重试不消耗故障转移预算：attempt-- 与循环自增相抵，apiKey 不变。
-          attempt -= 1
-          continue
-        }
-        if (yielded || !mayFailover || !isFailoverError(error)) throw error
-        this.fireKeyFailure(apiKey, messageOf(error))
-        // 真正的故障转移：换到下一个账号再试。
-        apiKey = await this.config.resolveApiKey()
+  /** Keep the original standalone adapter API for callers without an account pool. */
+  private async * candidates(): AsyncIterable<RequestAccount> {
+    if (this.config.accounts) {
+      yield* this.config.accounts()
+      return
+    }
+    const count = Math.max(1, Math.min(this.config.poolSize?.() ?? 1, MAX_FAILOVER_ATTEMPTS))
+    for (let i = 0; i < count; i++) {
+      const apiKey = await this.config.resolveApiKey()
+      yield {
+        apiKey,
+        success: () => this.config.onKeySuccess?.(apiKey),
+        failure: message => this.config.onKeyFailure?.(apiKey, message),
       }
     }
+  }
+
+  /** Each distinct account gets one attempt. Only history repairs may reuse it. */
+  async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const connection = this.config.options()
+    const tried = new Set<string>()
+    const dropped = new Set<string>()
+    let repairs = 0
+    let lastFailure: unknown
+    for await (const account of this.candidates()) {
+      if (tried.has(account.apiKey)) continue
+      tried.add(account.apiKey)
+      let pending: PendingRepair | undefined
+      let yielded = false
+      while (true) {
+        const dispatch: RequestDispatch = { sentToolCallIds: new Set() }
+        try {
+          for await (const chunk of this.open(options, connection, account, dropped, dispatch, pending)) {
+            yielded = true
+            yield chunk
+          }
+          return
+        } catch (error) {
+          if (error instanceof NoopRepairError && pending) throw pending.previousError
+          if (!yielded && error instanceof LlmError && error.failure.code === 'INVALID_REQUEST'
+            && repairs < MAX_REPAIR_ATTEMPTS) {
+            const ids = missingToolCallIds(error, dispatch.sentToolCallIds)
+            if (ids.length) {
+              for (const id of ids) dropped.add(id)
+              repairs++
+              pending = {
+                info: { toolCallIds: ids, message: messageOf(error), model: options.model },
+                previousPayload: dispatch.payload,
+                previousError: error,
+              }
+              continue
+            }
+          }
+          if (!isFailoverError(error)) throw error
+          // Include single-account and final failures. A reporting failure cannot hide the gateway error.
+          try { await account.failure?.(messageOf(error)) } catch { /* best effort */ }
+          if (yielded || tried.size >= MAX_FAILOVER_ATTEMPTS || options.signal?.aborted) throw error
+          lastFailure = error
+          break
+        }
+      }
+    }
+    throw lastFailure ?? new LlmError('cmdgo: 没有可用的账号凭据', 'MISSING_CREDENTIAL')
   }
 
   /** One guarded upstream exchange: idle watchdog + request + event parse. */
   private async * open(
     options: GenerateOptions,
     connection: CommandCodeGoConnectionOptions,
-    apiKey: string,
-    dropToolCallIds?: ReadonlySet<string>,
+    account: RequestAccount,
+    dropToolCallIds: ReadonlySet<string> | undefined,
+    dispatch: RequestDispatch,
+    repairAttempt?: PendingRepair,
   ): AsyncIterable<StreamChunk> {
     const consumer = new AbortController()
     const upstream = options.signal === undefined
@@ -408,8 +450,10 @@ export class CommandCodeGoAdapter extends LlmAdapter {
       options,
       watchdog.signal,
       connection,
-      apiKey,
+      account,
       repair,
+      dispatch,
+      repairAttempt,
     )[Symbol.asyncIterator]()
     let exhausted = false
     try {
@@ -422,6 +466,7 @@ export class CommandCodeGoAdapter extends LlmAdapter {
         yield result.value
       }
     } catch (error: unknown) {
+      if (error instanceof NoopRepairError) throw error
       if (timeoutOf(watchdog.signal, STREAM_IDLE_TIMEOUT_CODE) !== undefined) {
         throw new LlmError(
           `Command Code stream idle timeout after ${DEFAULT_STREAM_IDLE_TIMEOUT_MS}ms`,
@@ -444,10 +489,6 @@ export class CommandCodeGoAdapter extends LlmAdapter {
         }
       }
     }
-  }
-
-  private fireKeyFailure(apiKey: string, message: string): void {
-    void Promise.resolve(this.config.onKeyFailure?.(apiKey, message)).catch(() => {})
   }
 
   private fireRepair(info: CommandCodeGoRepairInfo): void {
@@ -477,12 +518,24 @@ export class CommandCodeGoAdapter extends LlmAdapter {
     options: GenerateOptions,
     signal: AbortSignal,
     connection: CommandCodeGoConnectionOptions,
-    apiKey: string,
-    repair?: RequestRepair,
+    account: RequestAccount,
+    repair: RequestRepair | undefined,
+    dispatch: RequestDispatch,
+    repairAttempt?: PendingRepair,
   ): AsyncIterable<StreamChunk> {
     const body = await buildRequest({ ...options, signal }, this.config.resolveImage, repair)
     signal.throwIfAborted()
+    dispatch.sentToolCallIds = emittedToolCallIds(body.params.messages)
     const payload = JSON.stringify(body)
+    if (repairAttempt !== undefined) {
+      // 确认自愈确实改变了请求体；若与上次完全相同则拒绝无意义重发。
+      if (payload === repairAttempt.previousPayload ||
+        repairAttempt.info.toolCallIds.some(id => dispatch.sentToolCallIds.has(id))) {
+        throw new NoopRepairError()
+      }
+      this.fireRepair(repairAttempt.info)
+    }
+    dispatch.payload = payload
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       // 请求指纹对齐官方 cmd CLI（v1.31.0 实测还原）：
@@ -495,7 +548,7 @@ export class CommandCodeGoAdapter extends LlmAdapter {
       'x-taste-learning': 'false',
       'x-session-id': buildCliSessionId(options.sessionId === undefined ? undefined : String(options.sessionId)),
       'x-project-slug': buildProjectSlug(),
-      'authorization': `Bearer ${apiKey}`,
+      'authorization': `Bearer ${account.apiKey}`,
       ...attributionHeaders(),
     }
 
@@ -518,22 +571,23 @@ export class CommandCodeGoAdapter extends LlmAdapter {
 
     if (!response.ok) {
       const raw = await response.text().catch(() => '')
-      const message = gatewayErrorMessage(raw) ?? `Command Code API error (HTTP ${response.status})`
+      const failure = httpFailure(response.status, raw)
+      const message = failure.message ?? `Command Code API error (HTTP ${response.status})`
       throw gatewayFailure(
         `${message} [model=${options.model}]`,
-        httpErrorCode(response.status, raw),
+        failure.code,
         response.status,
       )
     }
     // 网关已接受该 key：清掉账号上的失败记账。
-    void Promise.resolve(this.config.onKeySuccess?.(apiKey)).catch(() => {})
+    // Meter acceptance separately from the success that resets cooldown.
+    try { account.accepted?.() } catch { /* best effort */ }
     if (!response.body) {
       throw new LlmError('Command Code returned no response body', 'EMPTY_RESPONSE')
     }
 
     const state: CcStreamState = { blockIndex: 0 }
     let eventCount = 0
-    let sawError = false
     // 整轮是否产出过可用内容（正文或工具调用）：终态到达时用它挡住「空回合」
     // ——HTTP 200、流正常以 finish 结束，但没有任何可见输出。宿主会当成功收下，
     // `dsh-llm-retry` 也就没有介入的机会（它只对失败码重试）；用户看到的是
@@ -545,7 +599,6 @@ export class CommandCodeGoAdapter extends LlmAdapter {
       // 报「stream ended without finish-step」，把真正的错误（例如
       // "Tool result is missing for tool call …"）盖掉了。
       if (event.type === 'error') {
-        sawError = true
         const message = streamErrorText(event) ?? 'unknown gateway error'
         throw gatewayFailure(
           `Command Code gateway error: ${message} [model=${options.model}]`,
@@ -553,7 +606,6 @@ export class CommandCodeGoAdapter extends LlmAdapter {
         )
       }
       if (event.type === 'abort') {
-        sawError = true
         throw new LlmError('Command Code gateway aborted the stream', 'ABORTED')
       }
       // Each distinct content stream (text / reasoning / tool-call) opens its
@@ -576,6 +628,9 @@ export class CommandCodeGoAdapter extends LlmAdapter {
           'EMPTY_RESPONSE',
         )
       }
+      if (state.finished) {
+        try { await account.success?.() } catch { /* best effort */ }
+      }
       yield* chunks
       // finish-step 或 finish 任一到达都表示本轮已正常结束。
       if (state.finished === true) return
@@ -583,9 +638,7 @@ export class CommandCodeGoAdapter extends LlmAdapter {
     // Stream ended with no terminal marker at all: genuinely truncated. Report
     // enough context to tell a silent close from a mis-parsed body.
     throw new LlmError(
-      sawError
-        ? 'Command Code stream ended right after an error event'
-        : `Command Code stream ended without finish-step or finish (${eventCount} event(s) received)`,
+      `Command Code stream ended without finish-step or finish (${eventCount} event(s) received)`,
       'STREAM_CLOSED',
     )
   }
@@ -595,50 +648,29 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** 本轮请求里 assistant 声明过的工具调用 id（自愈只针对这些 id）。 */
-function declaredToolCallIds(messages: readonly Message[]): Set<string> {
+/** 提取最终发往网关的请求体里实际出现的工具调用 wire id（自愈只针对这些 id）。 */
+function emittedToolCallIds(messages: readonly { role: string; content: unknown }[]): Set<string> {
   const ids = new Set<string>()
-  const walk = (blocks: readonly ContentBlock[]): void => {
-    for (const block of blocks) {
-      if (block.type === 'tool-call') ids.add(block.id)
-      else if (block.type === 'tool-result') walk(block.content)
+  for (const message of messages) {
+    if (message.role !== 'assistant' || !Array.isArray(message.content)) continue
+    for (const part of message.content) {
+      if (typeof part === 'object' && part !== null && part.type === 'tool-call' && typeof part.toolCallId === 'string') {
+        ids.add(part.toolCallId)
+      }
     }
   }
-  for (const message of messages) walk(message.content)
   return ids
 }
 
-/**
- * 网关在请求形状校验失败时会点名「哪个 tool-call 缺结果」，例如
- * `Tool result is missing for tool call call_01`。这里把点名的 id 抠出来，
- * 供自愈重试把它们两侧一起丢掉（见 `stream()`）。
- */
-const MISSING_TOOL_RESULT_PATTERN = /tool result is missing for tool call[:\s]+["'`]?([A-Za-z0-9_.:@-]+)/gi
+/** Quoted IDs are literal. Only strip punctuation from an unquoted token after an exact miss. */
+const MISSING_TOOL_RESULT_PATTERN = /tool result is missing for tool call[:\s]+(?:([\x22'\x60])([^\r\n]+?)\1|([^\s\x22'\x60]+))/gi
 
-function missingToolCallIds(error: unknown): string[] {
-  const message = messageOf(error)
-  if (!/tool result is missing/i.test(message)) return []
-  const ids: string[] = []
-  for (const match of message.matchAll(MISSING_TOOL_RESULT_PATTERN)) {
-    const id = match[1]
-    if (id !== undefined && id.length > 0 && !ids.includes(id)) ids.push(id)
+function missingToolCallIds(error: unknown, sent: ReadonlySet<string>): string[] {
+  const ids = new Set<string>()
+  for (const match of messageOf(error).matchAll(MISSING_TOOL_RESULT_PATTERN)) {
+    const raw = match[2] ?? match[3]
+    const id = match[1] || sent.has(raw) ? raw : raw.replace(/[.,:;!?，。；：]$/, '')
+    if (sent.has(id)) ids.add(id)
   }
-  return ids
-}
-
-/** Map a gateway HTTP status / error body to a stable harness LlmError code. */
-function httpErrorCode(status: number, body: string): string {
-  if (status === 401 || status === 403) {
-    // MODEL_NOT_IN_PLAN is a plan/permission failure, not a credential one:
-    // the key is fine, the selected model is above the Go tier.
-    if (body.includes('MODEL_NOT_IN_PLAN')) return 'PERMISSION'
-    return 'AUTH'
-  }
-  if (status === 429) return 'RATE_LIMIT'
-  if (status === 400) {
-    if (isContextWindowExceededError(body)) return CONTEXT_WINDOW_EXCEEDED_CODE
-    return 'INVALID_REQUEST'
-  }
-  if (status >= 500) return 'SERVER'
-  return `HTTP_${status}`
+  return [...ids]
 }

@@ -202,6 +202,14 @@ check('settings.section 存在', bySlot['settings.section'] !== undefined)
 nextSnapshot = status
 const consoleTree = bySlot['settings.section'].component({})
 nextSnapshot = undefined
+nextSnapshot = { ...status, accounts: [
+  { id: 'legacy', needsReauth: true, enabled: false },
+  { id: 'pending', removing: true, enabled: false },
+] }
+const blockedTree = JSON.stringify(bySlot['settings.section'].component({}))
+check('冲突和待清理的行明确显示原因', blockedTree.includes('需重新授权') && blockedTree.includes('待清理'))
+check('问题账号保留移除入口，不提供重新启用按钮', blockedTree.includes('移除') && !blockedTree.includes('"启用"'))
+nextSnapshot = undefined
 /** 把渲染结果转成 { tag, cls, kids } 的轻量树，方便按结构查元素。 */
 const toTree = (node) => {
   if (node === null || node === undefined || node === false) return null
@@ -681,6 +689,29 @@ check('配色切换是乐观更新（先改本地再发请求），失败要回�
   && /setSnap\(before\)/.test(clientSource))
 check('固定偏好下不订阅主题事件（否则宿主每次换主题都白重渲染一次）',
   /if \(themePrefOf\(snap\) !== 'system'\) return undefined;/.test(clientSource))
+
+{
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)))
+  const hooks = new Function('fetch', 'setBusy', 'setAcctBusy', 'setAccountNotice', 'refresh', 'window',
+    section('async function api(path', 'function fmtTime(') +
+    section('const changeAccounts = async', 'const refreshUsageNow = async') +
+    'return { logout, removeAccount };')
+  const notices = []
+  let refreshes = 0, requests = 0, confirmed = false
+  const actions = hooks(async path => {
+    requests++
+    return path.endsWith('/logout')
+      ? new Response('{"ok":false,"error":"partial failure"}', { status: 500 })
+      : new Response('{"ok":true,"warning":"key retained"}')
+  }, () => {}, () => {}, value => notices.push(value), async () => { refreshes++ }, { confirm: () => confirmed })
+  await actions.logout()
+  check('清空账号池取消确认后不发请求', requests === 0)
+  confirmed = true
+  await actions.logout()
+  check('清空部分失败仍刷新并显示具体错误', refreshes === 1 && notices.at(-1).includes('partial failure'))
+  await actions.removeAccount('one')
+  check('移除后提示凭据被保留', refreshes === 2 && notices.at(-1) === 'key retained')
+}
 
 /* 清掉注册的 effect 清理函数，避免桩里的订阅残留。 */
 cleanups.forEach((fn) => { try { fn() } catch (e) { /* 忽略 */ } })

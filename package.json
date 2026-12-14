@@ -24,7 +24,7 @@
   "scripts": {
     "build": "bash scripts/build.sh",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "smoke": "node scripts/smoke-protocol.mjs && node scripts/smoke-repair.mjs && node scripts/smoke-go-plan.mjs && node scripts/smoke-request-stats.mjs && node scripts/smoke-meter.mjs && node scripts/smoke-client.mjs && node scripts/smoke-empty-turn.mjs && node scripts/smoke-settings.mjs && node scripts/smoke-settings-projection.mjs && node scripts/smoke-routes.mjs && node scripts/smoke-image-target.mjs"
+    "smoke": "node scripts/smoke-protocol.mjs && node scripts/smoke-repair.mjs && node scripts/smoke-go-plan.mjs && node scripts/smoke-request-stats.mjs && node scripts/smoke-meter.mjs && node scripts/smoke-client.mjs && node scripts/smoke-empty-turn.mjs && node scripts/smoke-settings.mjs && node scripts/smoke-settings-projection.mjs && node scripts/smoke-routes.mjs && node scripts/smoke-image-target.mjs && node scripts/smoke-pool.mjs && node scripts/smoke-oauth.mjs && node scripts/smoke-failover.mjs"
   },
   "keywords": [
     "dsh",
